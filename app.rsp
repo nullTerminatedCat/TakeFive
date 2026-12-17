@@ -1,0 +1,12 @@
+-r:System.Xml.dll,System.Xaml.dll,System.Windows.Forms.dll,WindowsBase.dll,PresentationCore.dll,PresentationFramework.dll
+-optimize+
+-win32icon:build\Rest.ico
+-win32manifest:src\App.manifest
+-resource:src\Theme.xaml,Theme
+-resource:assets\wallpapers\14560_1k.jpg,Wallpaper.14560
+-resource:assets\wallpapers\16017_1k.jpg,Wallpaper.16017
+-resource:assets\wallpapers\16096_1k.jpg,Wallpaper.16096
+-resource:assets\wallpapers\16148_1k.jpg,Wallpaper.16148
+-resource:assets\wallpapers\23429_1k.jpg,Wallpaper.23429
+-resource:assets\wallpapers\31678_1k.jpg,Wallpaper.31678
+src\*.cs

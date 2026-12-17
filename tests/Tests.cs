@@ -1,0 +1,427 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using System.Threading;
+
+namespace Rest {
+class Tests {
+    static int count;
+    static void Check(bool ok,string message) {
+        if(!ok) throw new Exception("FAILED: "+message);
+        Console.WriteLine("OK "+message);count++;
+    }
+    static DateTime At(int h,int m=0) => new DateTime(2026,12,14,h,m,0);
+    [STAThread] public static int Main(string[] args) {
+        try {
+            Logic();
+            HabitChecks();
+            if(args.Contains("themes"))Themes();
+            if(args.Contains("ui") || args.Contains("desktop"))Visuals(args.Contains("desktop"));
+            Console.WriteLine($"Passed {count} checks.");
+            return 0;
+        } catch(Exception e) {
+            var cause=e.GetBaseException();
+            Console.WriteLine(cause.GetType().FullName);
+            Console.WriteLine(cause.StackTrace);
+            return 1;
+        }
+    }
+    static Plan SampleSchedule() => new Plan {
+        Items = new List<Reminder> {
+            new Reminder(), new Reminder { Times="10:30 15:30" },
+            new Reminder { Enabled=false }, new Reminder { Enabled=false }
+        }
+    };
+    static void Logic() {
+        var p=Plan.Defaults();
+        Check(!p.ForceBreak && p.PopupDuration==60 && p.BreakDuration==300,"normal 60 seconds, force break off");
+        var oldPath=Path.GetFullPath("build/older-plan.xml");
+        File.WriteAllText(oldPath,"<Plan><Start>570</Start><CenterPopup>true</CenterPopup></Plan>");
+        var prior=new Store(oldPath).Load();
+        Check(prior.CenterPopup && !prior.ForceBreak && prior.PopupDuration==60 && prior.BreakDuration==300,"old plan migration");
+        prior.BreakSeconds=-1;prior.PopupSeconds=99999;
+        Check(prior.BreakDuration==1 && prior.PopupDuration==600,"duration bounds");
+        Check(p.Start==570 && p.End==1110 && p.Days==31 && p.Quiet && p.QuietStart==690 &&
+            p.QuietEnd==780 && p.Nearby && p.Plant && !p.Private && !p.FullScreen,"first-run hours and preferences");
+        Check(p.Items.Count==4 && p.Items.All(r=>r.Enabled && !r.Own && !r.Reset) &&
+            p.Items[0].Minutes==60 && p.Items[1].Times=="10:30 15:30 17:30" &&
+            p.Items[2].Minutes==90 && p.Items[3].Minutes==45,"first-run reminder rules");
+        Check(p.Tick(At(10,30),false).Count==2 && !p.Tick(At(11,30),false).Any() &&
+            p.Items[0].Next(p,At(11,30))==At(13,30) && p.Tick(At(17,30),false).Contains(p.Items[1]),
+            "first-run schedule respects lunch and last fixed time");
+        p=SampleSchedule();
+        var water=p.Items[0];var fixedTask=p.Items[1];
+        Check(Clock.Normalize("15:30，10:30 10:30 9：00")=="09:00 10:30 15:30","sort and normalize");
+        Check(Clock.Normalize("25:00")==null && Clock.Normalize("10:63")==null && Clock.Normalize("24:00")==null, "invalid times");
+        Check(water.Next(p,At(9))==At(10) && water.Next(p,At(10,20))==At(11),"hourly start");
+        Check(fixedTask.Next(p,At(10,30))==At(15,30),"fixed schedule");
+        Check(water.Next(p,At(17))==At(10).AddDays(1),"exclusive end");
+        Check(p.Tick(At(10),false).Single()==water,"first due");
+        Check(!p.Tick(At(10),false).Any(),"clock repeat suppressed");
+        water.Snooze(p,At(10),10);
+        Check(!water.Pending && water.Upcoming(p,At(10))==At(10,10),"snooze");
+        Check(p.Tick(At(10,10),false).Single()==water,"snooze delivered");
+        water.Finish(At(10,10));
+        Check(water.Count==1 && water.Next(p,At(10,10))==At(11),"unchanged anchor");
+        water.Reset=true;
+        Check(water.Next(p,At(10,10))==At(11,10),"completion anchor");
+        water.Reset=false;
+        water.Snooze(p,At(10,55),10);
+        Check(water.Later==default && water.Upcoming(p,At(10,55))==At(11),"collision");
+        water.Finish(At(10,56),At(11));
+        Check(p.Tick(At(11),false).Count==0 && water.Next(p,At(11))==At(12),"early completion");
+        p.Quiet=true;
+        Check(p.Tick(At(12),false).Count==0 && water.Next(p,At(12))==At(14),"lunch");
+        Check(water.SnoozeTime(p,At(11,55),10)==At(14),"snooze into lunch");
+        p.PauseUntil=At(15);
+        Check(p.Tick(At(14),false).Count==0 && water.Next(p,At(14))==At(15),"manual pause");
+        Check(!p.Tick(At(15),true).Any() && !p.Tick(At(15),false).Any(),"lock and resume");
+        fixedTask.Times="16:00";
+        Check(p.Tick(At(16),false).Count==2 && water.Pending && fixedTask.Pending,"two due");
+        fixedTask.Finish(At(16));
+        Check(water.Pending && !fixedTask.Pending,"independent completion");
+        water.Snooze(p,At(16),15);
+        var store=new Store(Path.GetFullPath("build/test-plan.xml"));
+        store.Save(p);store.Save(p);
+        p=store.Load();
+        Check(p.Items.Count==4 && p.Items[0].Later==At(16,15) && p.Items[1].Count==1 && p.PauseUntil==At(15),"saved and restored");
+        p.Tick(At(16,15),false);
+        p.Roll(At(0).AddDays(1));
+        Check(p.Items.All(r=>r.Count==0 && !r.Pending && r.Fired.Count==0),"midnight");
+        p=SampleSchedule();water=p.Items[0];
+        p.Days=31;
+        Check(water.Next(p,At(17).AddDays(4))==At(10).AddDays(7),"weekdays");
+        water.Own=true;water.Days=32;water.Start=480;water.End=600;
+        Check(water.Next(p,At(17))==At(9).AddDays(5),"override");
+        water.End=540;
+        Check(water.Next(p,At(17))==DateTime.MaxValue,"unreachable window");
+        p=SampleSchedule();p.Nearby=true;
+        p.Items[2].Enabled=true;p.Items[2].Minutes=65;
+        p.Items[1].Times="10:03";
+        Check(p.Tick(At(10),false).Count==2 && p.Items[2].Skip==At(10,5) && !p.Items[1].Pending,"nearby only intervals");
+        Check(!p.Tick(At(10,5),false).Any(),"avoid duplicate nearby");
+        p.Start=0;p.End=1440;p.Items[1].Times="00:00 23:59";
+        Check(p.Items[1].Next(p,At(23,59))==At(0).AddDays(1),"full day midnight");
+        using(var a=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\Rest.Test."+System.Diagnostics.Process.GetCurrentProcess().Id,out bool first))
+        using(var b=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\Rest.Test."+System.Diagnostics.Process.GetCurrentProcess().Id,out bool second)) {
+            b.Set();
+            Check(first && !second && a.WaitOne(0),"single instance signaling");
+        }
+    }
+    static void HabitChecks() {
+        var p=Plan.Defaults();
+        var h=p.Habits;
+        var monday=At(10,30);
+        Check(h.On(monday).Score==null && HabitView.Theme(null)==4,"no invented score on empty days");
+        var group=p.Tick(monday,false);
+        Check(group.Count==2 && h.Open.Count==1,"one opportunity for simultaneous tasks");
+        p.Complete(group[0],monday.AddMinutes(5));p.Complete(group[1],monday.AddMinutes(6));
+        Check(h.On(monday).Score==100 && h.Points==10 && h.Streak==1,"no double points for merged tasks");
+        var next=p.Tick(At(11),false);
+        Check(next.Count==2,"scheduled simultaneous intervals");
+        foreach(var item in next)p.Dismiss(item);
+        Check(h.On(monday).Score==50 && h.Points==10 && h.Streak==0 && h.Best==1,"refusal resets streak but retains earnings");
+        p.Tick(At(12),false);p.Tick(At(13,30),true);
+        Check(h.Open.Count==0 && h.On(monday).Total==2,"quiet and blocked reminders excluded");
+        p=SampleSchedule();h=p.Habits;
+        var r=p.Tick(At(10),false).Single();
+        r.Snooze(p,At(10),5);
+        p.Tick(At(10,5),false);
+        p.Complete(r,At(10,5));
+        Check(h.On(monday).Score==70 && h.Points==7,"snooze counts once with partial credit");
+        p.Complete(r,At(10,55),At(11));p.Complete(r,At(10,55),At(11));
+        Check(h.On(monday).Score==85 && h.Points==17 && h.Streak==2,"early completion single credit");
+        p.Tick(At(12),false);
+        p.Tick(At(13),false);
+        Check(h.On(monday).Skipped==1 && h.Open.Count==1,"overdue replaced opportunity");
+        var store=new Store(Path.GetFullPath("build/habit-check.xml"));
+        store.Save(p);p=store.Load();h=p.Habits;
+        Check(h.Open.Count==1 && h.Points==17 && h.Best==2,"restore history and outstanding round");
+        p.Roll(monday.AddDays(1));
+        Check(h.On(monday).Skipped==2 && h.On(monday.AddDays(1)).Score==null,"midnight settles outstanding round");
+        p=Plan.Defaults();p.ForceBreak=true;
+        group=p.Tick(monday,false);
+        var round=p.Habits.TakeBreak(group);
+        p.Habits.FinishBreak(round);
+        Check(p.Habits.Points==10 && group.All(x=>x.Pending && x.Count==0),"full break rewards rest without inventing task completions");
+        foreach(var item in group)p.Complete(item,monday);
+        Check(p.Habits.Points==10 && p.Habits.Open.Count==0,"manual task confirmations after force break do not award twice");
+        Check(new[]{0,59,60,79,80,94,95,100}.Select(x=>HabitView.Theme(x)).SequenceEqual(new[]{0,0,1,1,2,2,3,3}),"scene score boundaries");
+    }
+    static void Themes() {
+        var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+        UI.Theme();
+        var p=Plan.Defaults();
+        var w=new Settings(p,false,false,(draft,startup)=>true,draft=>{});
+        w.ShowActivated=false;w.ShowInTaskbar=false;w.Opacity=0;w.Show();
+        Click(w,"习惯记录");
+        Capture(w,"habits-empty");
+        var book=p.Habits;
+        for(int i=6;i>=0;i--) {
+            if(i==4 || i==3)continue;
+            var d=new HabitDay{Date=Clock.Now.Date.AddDays(-i),Timely=10-i,Late=1,Skipped=i};
+            book.Days.Add(d);book.Points+=d.Points;
+        }
+        book.Streak=6;book.Best=12;
+        w.RefreshHabits(book);Capture(w,"habits");
+        int index=0;
+        foreach(string title in new[]{"月光湖畔  0–59","日出山谷  60–79","晴日松林  80–94","极光雪峰  95–100"}) {
+            Click(w,title);Capture(w,"scene-"+index++);
+        }
+        Click(w,"回到今天");
+        Check(Find<TextBlock>(w).Any(t=>t.Text.Contains("97 分")),"return from scene preview");
+        Click(w,"我的提醒");w.Close();app.Shutdown();
+    }
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
+    static IEnumerable<T> Find<T>(DependencyObject parent) where T:DependencyObject {
+        if(parent is T node)yield return node;
+        for(int i=0;i<VisualTreeHelper.GetChildrenCount(parent);i++)
+            foreach(var item in Find<T>(VisualTreeHelper.GetChild(parent,i)))yield return item;
+    }
+    static void Click(Window window,string action) {
+        var b=Find<Button>(window).First(b=>b.Content as string==action);
+        b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        window.UpdateLayout();
+    }
+    static void Preview(Window w,string name) {
+        w.Opacity=0;w.ShowInTaskbar=false;w.ShowActivated=false;
+        w.Show(); Capture(w,name);
+    }
+    static void Capture(Window w,string name) {
+        GC.Collect();GC.WaitForPendingFinalizers();
+        w.UpdateLayout();
+        var view=(FrameworkElement)w.Content;
+        if(view is DockPanel panel)panel.Background=w.Background;
+        var bmp=new RenderTargetBitmap((int)Math.Ceiling(view.ActualWidth+view.Margin.Left+view.Margin.Right),(int)Math.Ceiling(view.ActualHeight+view.Margin.Top+view.Margin.Bottom),96,96,PixelFormats.Pbgra32);
+        bmp.Render(view);
+        var enc=new PngBitmapEncoder();enc.Frames.Add(BitmapFrame.Create(bmp));
+        using(var file=File.Create("build/"+name+".png"))enc.Save(file);
+        Check(view.ActualWidth>100 && view.ActualHeight>80,name+" layout");
+    }
+    static void Visuals(bool desktop) {
+        var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+        UI.Theme();
+        var p=Plan.Defaults();
+        p.Roll(Clock.Now);
+        bool saved=false;
+        Plan trial=null,committed=null;
+        var w=new Settings(p,true,false,(draft,startup)=>{saved=startup;committed=draft;return true;},draft=>trial=draft);
+        Preview(w,"main");
+        Click(w,"时间与偏好");Capture(w,"time");
+        var choices=Find<RadioButton>(w).Where(x=>x.GroupName=="PopupPosition").ToArray();
+        Check(choices.Length==2 && choices[0].IsChecked==true && !p.CenterPopup,"bottom right by default");
+        choices[1].IsChecked=true;
+        Click(w,"试弹一次");
+        Check(trial.CenterPopup && !p.CenterPopup,"center preview without changing saved plan");
+        Capture(w,"position");
+        Click(w,"休息模式");
+        var force=Find<CheckBox>(w).Single(c=>c.Content as string=="强制休息");
+        var durations=Find<TextBox>(w).Where(c=>c.IsVisible).ToArray();
+        Check(durations.Length==2 && durations[0].IsEnabled && !durations[1].IsEnabled,"normal duration input");
+        durations[0].Text="95";
+        force.IsChecked=true;
+        Check(!durations[0].IsEnabled && durations[1].IsEnabled,"break duration input");
+        durations[1].Text="47";
+        var wallpapers=Find<RadioButton>(w).Where(x=>x.GroupName=="RestWallpaper").ToArray();
+        Check(wallpapers.Length==8 && wallpapers[0].IsChecked==true,"rotate plus six wallpapers and original");
+        wallpapers[2].IsChecked=true;
+        Capture(w,"break-mode");
+        Click(w,"试弹一次");
+        Check(trial.ForceBreak && trial.BreakDuration==47 && !p.ForceBreak,"force preview isolated");
+        Click(w,"我的提醒");
+        var editor=new Editor(p,p.Items[1],false);
+        Preview(editor,"editor");editor.Close();
+        Click(w,"开始提醒");Check(saved,"first-run startup selected");
+        var store=new Store(Path.GetFullPath("build/position.xml"));
+        store.Save(committed);
+        var restored=store.Load();
+        Check(restored.CenterPopup,"center preference persisted");
+        Check(restored.ForceBreak && restored.PopupDuration==95 && restored.BreakDuration==47,"seconds persist");
+        Check(restored.Wallpaper==Wallpapers.Names[1],"wallpaper selection persisted");
+        BreakChecks(restored);
+        var area=SystemParameters.WorkArea;
+        bool Centered(Window x) => Math.Abs(x.Left+(x.ActualWidth-area.Width)/2-area.Left)<1.1 &&
+            Math.Abs(x.Top+(x.ActualHeight-area.Height)/2-area.Top)<1.1;
+        var centered=new Toast(restored,restored.Items.Take(2),()=>{});
+        Preview(centered,"center");
+        Check(Centered(centered),"centered in work area");
+        Click(centered,"完成");
+        Check(Centered(centered),"center after completing one task");
+        Click(centered,"▾");
+        Check(Centered(centered),"center after snooze options expand");
+        centered.Close();
+        var reset=new Settings(restored,false,false,(draft,startup)=>{committed=draft;return true;},draft=>{});
+        reset.ShowActivated=false;reset.ShowInTaskbar=false;reset.Opacity=0;
+        reset.Show();Click(reset,"时间与偏好");
+        var restoredOptions=Find<RadioButton>(reset).Where(x=>x.GroupName=="PopupPosition").ToArray();
+        Check(restoredOptions[1].IsChecked==true,"center selected on reopen");
+        restoredOptions[0].IsChecked=true;
+        Click(reset,"保存设置");Check(!committed.CenterPopup,"switch back to bottom right");
+        Check(reset.IsVisible && restoredOptions[0].IsVisible,"save keeps current settings tab open");
+        Check(Find<TextBlock>(reset).Any(t=>t.Text=="已保存 · 每次休息 47 秒"),"save confirmation with actual seconds");
+        Click(reset,"休息模式");
+        var seconds=Find<TextBox>(reset).Single(c=>c.IsVisible && c.IsEnabled);
+        seconds.Text="10";
+        Click(reset,"保存设置");
+        Check(reset.IsVisible && seconds.IsVisible && committed.BreakDuration==10,"save changed duration in place");
+        seconds.Text="23";
+        Click(reset,"我的提醒");
+        Check(committed.BreakDuration==10 && Find<TextBlock>(reset).Any(t=>t.Text=="有未保存的修改"),
+            "edits after save stay isolated from running plan");
+        reset.Close();
+        var existing=new Settings(p,false,false,(draft,startup)=>{saved=startup;return true;},draft=>{});
+        existing.Opacity=0;existing.ShowInTaskbar=false;existing.ShowActivated=false;
+        existing.Show();existing.UpdateLayout();
+        Click(existing,"保存设置");Check(!saved,"respect existing startup opt-out");
+        existing.Close();
+        p.Items[0].Pending=p.Items[1].Pending=true;
+        p.Items[0].Count=5;
+        int opened=0,closed=0;
+        var today=new Today(restored,()=>{},()=>opened++);
+        Preview(today,"today");
+        Check(today.Left>area.Left+area.Width/2-today.ActualWidth/2 && !Centered(today),"tray stays in corner");
+        // Hidden test windows never actually take focus. Replay the loss of
+        // activation that Windows delivers while closing the foreground panel.
+        var deactivate=typeof(Window).GetMethod("OnDeactivated",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Exception closeError=null;
+        today.Closing+=(o,e)=>{
+            try {deactivate.Invoke(today,new object[]{EventArgs.Empty});}
+            catch(Exception ex) {closeError=ex.GetBaseException();}
+        };
+        today.Closed+=(o,e)=>closed++;
+        Click(today,"提醒设置");
+        if(closeError!=null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(closeError).Throw();
+        Check(closed==1 && opened==1 && !today.IsVisible,"today closes once and opens settings");
+        var outside=new Today(p,()=>{},()=>opened++){ShowActivated=false,Opacity=0};
+        outside.Show();
+        deactivate.Invoke(outside,new object[]{EventArgs.Empty});
+        Check(!outside.IsVisible && opened==1,"ordinary focus loss still dismisses the panel");
+        var foreground=Native.GetForegroundWindow();
+        var popup=new Toast(p,p.Items.Take(2),()=>{});
+        Preview(popup,"toast");
+        Check(Math.Abs(area.Right-popup.Left-popup.ActualWidth-14)<1.1 &&
+              Math.Abs(area.Bottom-popup.Top-popup.ActualHeight-12)<1.1,"popup bottom right in work area");
+        var handle=new WindowInteropHelper(popup).Handle;
+        Check((Native.GetWindowLong(handle,-20)&0x08000000)!=0 && !popup.ShowActivated,"WS_EX_NOACTIVATE");
+        Check(SendMessage(handle,0x21,IntPtr.Zero,new IntPtr(0x02010001)).ToInt32()==3,"mouse no activate");
+        Click(popup,"完成");
+        Check(p.Items[0].Count==6 && popup.VisibleTasks.Count()==1,"complete single row");
+        Click(popup,"▾");Click(popup,"5 分钟");
+        Check(!popup.IsVisible && !p.Items[1].Pending,"snooze action");
+        Check(foreground==Native.GetForegroundWindow(),"foreground preserved");
+        var demo=new Toast(p,p.Items.Take(2),()=>{},true);
+        demo.Opacity=0;demo.Show();demo.UpdateLayout();
+        Check(Find<Button>(demo).Any(x=>x.Content as string=="10 分钟后提醒"),"snooze visible in preview");
+        Check(Find<Button>(demo).All(x=>!x.Focusable),"toast buttons cannot take focus");
+        Click(demo,"全部完成");Check(p.Items[0].Count==6,"trial does not save");
+        if(desktop) {
+            using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset))
+            using(var host=new Host(signal,Path.GetFullPath("build/test-plan.xml"))) {
+                for(int i=0;i<3;i++) {
+                    host.ShowToday();
+                    var panel=app.Windows.OfType<Today>().Single();
+                    panel.UpdateLayout();
+                    Check(panel.IsActive,"desktop panel is active before settings click");
+                    Click(panel,"提醒设置");
+                    var settings=app.Windows.OfType<Settings>().Single();
+                    Check(settings.IsVisible && !panel.IsVisible,"active panel opens real settings");
+                    settings.Close();
+                }
+            }
+        }
+        app.Shutdown();
+    }
+    static void BreakChecks(Plan p) {
+        int declined=0,accepted=0;
+        BreakWarning Warning()=>new BreakWarning(p,p.Items.Take(2),false,ok=>{if(ok)accepted++;else declined++;});
+        var reject=Warning();
+        Preview(reject,"notice");
+        reject.Update(TimeSpan.FromMilliseconds(9999));
+        Check(reject.IsVisible && accepted==0,"full ten seconds to refuse");
+        Click(reject,"拒绝本次");
+        reject.Update(TimeSpan.FromSeconds(11));
+        Check(!reject.IsVisible && declined==1 && accepted==0,"refusal cancels rest");
+        var auto=Warning();
+        Preview(auto,"countdown");
+        auto.Update(TimeSpan.FromSeconds(10));
+        auto.Update(TimeSpan.FromSeconds(11));
+        Check(!auto.IsVisible && accepted==1,"timeout starts exactly one break");
+        var direct=Warning();
+        Preview(direct,"notice");
+        Click(direct,"立即休息");
+        Check(accepted==2 && !direct.IsVisible,"start now");
+        int stopped=0;
+        var rest=new BreakSession(47,()=>stopped++);
+        rest.Update(TimeSpan.FromMilliseconds(46999));
+        Check(stopped==0,"rest lasts configured seconds");
+        rest.Update(TimeSpan.FromSeconds(47));rest.Stop();
+        Check(stopped==1,"rest expires once");
+        Check(Wallpapers.Names.Length==6 && Wallpapers.Names.All(n=>Wallpapers.Load(n)?.PixelWidth==1920),
+            "all six embedded wallpapers decode at original resolution");
+        Check(Wallpapers.Next("original")==null && Wallpapers.Next("rotate")!=null,"wallpaper fallback and rotation");
+        var screen=new BreakScreen("喝水、休息眼睛",false,Wallpapers.Next(p.Wallpaper)){Width=960,Height=580,Topmost=false};
+        screen.RenderRemaining(47,47);
+        Preview(screen,"rest-screen");
+        Check(Find<TextBlock>(screen).Any(t=>t.Text=="00:47"),"break seconds on screen");
+        Check(!Find<Button>(screen).Any(),"no in-break exit button");
+        screen.RaiseEvent(new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice,
+            PresentationSource.FromVisual(screen),0,System.Windows.Input.Key.Escape){
+                RoutedEvent=System.Windows.Input.Keyboard.PreviewKeyDownEvent});
+        Check(screen.IsVisible,"Esc leaves countdown running");
+        screen.Close();
+        // Run the real dispatcher and screen placement with invisible, non-activating windows.
+        var invisible=new Style(typeof(BreakScreen));
+        invisible.Setters.Add(new Setter(Window.OpacityProperty,0d));
+        invisible.Setters.Add(new Setter(Window.ShowActivatedProperty,false));
+        invisible.Setters.Add(new Setter(Window.IsHitTestVisibleProperty,false));
+        invisible.Setters.Add(new Setter(Window.AllowsTransparencyProperty,true));
+        var app=Application.Current;
+        app.Resources[typeof(BreakScreen)]=invisible;
+        var frame=new DispatcherFrame();
+        var demoPlan=p.Copy();demoPlan.BreakSeconds=10;
+        var silentWarning=new Style(typeof(BreakWarning));
+        silentWarning.Setters.Add(new Setter(Window.OpacityProperty,0d));
+        app.Resources[typeof(BreakWarning)]=silentWarning;
+        using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset))
+        using(var host=new Host(signal,Path.GetFullPath("build/test-plan.xml"))) {
+            host.Trial(demoPlan);
+            var notice=app.Windows.OfType<BreakWarning>().Single();
+            notice.UpdateLayout();
+            Check(Find<TextBlock>(notice).Any(t=>t.Text=="全屏休息 10 秒"),"trial warning uses configured seconds");
+            notice.Update(TimeSpan.FromSeconds(10));
+            var displays=app.Windows.OfType<BreakScreen>().ToArray();
+            Check(displays.Length>0 && displays.All(s=>Find<TextBlock>(s).Any(t=>t.Text=="00:10")),
+                "trial starts with ten seconds instead of fixed five");
+        }
+        app.Resources.Remove(typeof(BreakWarning));
+        bool expired=false;
+        var live=new BreakSession(1,()=>{expired=true;frame.Continue=false;});
+        var watchdog=new DispatcherTimer{Interval=TimeSpan.FromSeconds(4)};
+        watchdog.Tick+=(o,e)=>frame.Continue=false;
+        try {
+            live.Start("测试",false);
+            var windows=app.Windows.OfType<BreakScreen>().ToArray();
+            Check(windows.Length==System.Windows.Forms.Screen.AllScreens.Length &&
+                windows.All(x=>x.IsVisible && x.Topmost && x.Opacity==0 && !x.ShowActivated),"invisible topmost overlay on each display");
+            windows[0].Close();
+            Check(windows.All(x=>x.IsVisible) && !expired,"individual close does not end rest");
+            watchdog.Start();
+            Dispatcher.PushFrame(frame);
+            Check(expired && windows.All(x=>!x.IsVisible),"dispatcher closed all overlays after one second");
+        } finally {
+            watchdog.Stop();
+            live.Stop();
+            app.Resources.Remove(typeof(BreakScreen));
+        }
+    }
+}
+}

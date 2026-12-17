@@ -1,0 +1,333 @@
+using Microsoft.Win32;
+using System;
+using System.IO;
+using System.Linq;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using Forms=System.Windows.Forms;
+using static Rest.UI;
+
+namespace Rest {
+static class Program {
+    [STAThread] public static void Main() {
+        using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\Rest.Healthy.F8B2D9.Settings",out bool first)) {
+            if(!first) {signal.Set();return;}
+            var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+            try {
+                Theme();
+                using(var host=new Host(signal)) {
+                    host.Start();
+                    app.Run();
+                }
+            } catch(Exception ex) {
+                MessageBox.Show("无法继续运行。\n"+ex.Message,"歇一会儿",MessageBoxButton.OK,MessageBoxImage.Error);
+            }
+        }
+    }
+}
+
+static class Startup {
+    const string Key=@"Software\Microsoft\Windows\CurrentVersion\Run", Name="RestHealthyReminder";
+    public static bool Enabled {
+        get {using(var key=Registry.CurrentUser.OpenSubKey(Key)) return key?.GetValue(Name)!=null;}
+        set {
+            using(var key=Registry.CurrentUser.CreateSubKey(Key)) {
+                if(value)key.SetValue(Name,"\""+Assembly.GetExecutingAssembly().Location+"\"");
+                else key.DeleteValue(Name,false);
+            }
+        }
+    }
+}
+
+sealed class Host : IDisposable {
+    readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};
+    readonly Dispatcher ui=Dispatcher.CurrentDispatcher;
+    readonly EventWaitHandle signal;
+    readonly Forms.NotifyIcon tray=new Forms.NotifyIcon();
+    readonly Forms.ContextMenuStrip menu=new Forms.ContextMenuStrip();
+    readonly Store store;
+    Plan plan;
+    DateTime last=Clock.Now;
+    Settings settings;
+    Today today;
+    Toast toast;
+    Window preview;
+    BreakWarning warning;
+    BreakSession rest;
+    bool started,exiting,locked,sleeping,saveFailed;
+
+    public Host(EventWaitHandle signal,string file=null) {
+        this.signal=signal;
+        if(file==null)file=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"HealthyRest","plan.xml");
+        store=new Store(file);
+        started=File.Exists(file);
+        plan=started?store.Load():Plan.Defaults();
+        plan.Roll(Clock.Now);
+        foreach(var r in plan.Items.Where(r=>r.Later<=last))r.Later=default;
+    }
+    public void Start() {
+        tray.Icon=System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
+        tray.ContextMenuStrip=menu;
+        tray.MouseClick+=(o,e)=>{if(e.Button==Forms.MouseButtons.Left)ShowToday();};
+        menu.Font=new System.Drawing.Font("Microsoft YaHei UI",10);
+        menu.Opening+=(o,e)=>{BuildMenu();e.Cancel=false;};
+        BuildMenu();Hint();
+        tray.Visible=true;
+        SystemEvents.SessionSwitch+=Session;
+        SystemEvents.PowerModeChanged+=Power;
+        SystemEvents.TimeChanged+=TimeChanged;
+        SystemEvents.DisplaySettingsChanged+=DisplaysChanged;
+        timer.Tick+=(o,e)=>Pump();
+        timer.Start();
+        if(!started)Open();
+    }
+    void BuildMenu() {
+        foreach(var item in menu.Items.Cast<Forms.ToolStripItem>().ToArray())item.Dispose();
+        menu.Items.Clear();
+        void Add(string label,Action click) {
+            menu.Items.Add(label,null,(o,e)=>ui.BeginInvoke(click));
+        }
+        Add("今日提醒",ShowToday);
+        Add("习惯记录",ShowHistory);
+        Add("新增提醒",()=>Open(true));
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        if(started) {
+            if(plan.PauseUntil>Clock.Now) Add("恢复提醒 · 原定 "+Clock.Label(plan.PauseUntil),()=>Pause(default));
+            else {
+                Add("暂停 30 分钟",()=>Pause(Clock.Now.AddMinutes(30)));
+                Add("暂停 1 小时",()=>Pause(Clock.Now.AddHours(1)));
+                Add("暂停到指定时间…",PauseDialog);
+                Add("今天不再提醒",()=>Pause(Clock.Now.Date.AddDays(1)));
+            }
+            menu.Items.Add(new Forms.ToolStripSeparator());
+        }
+        Add("提醒设置",()=>Open());
+        Add("退出",Quit);
+    }
+    void PauseDialog() {
+        var w=new Window();
+        UI.WindowStyle(w,"暂停到指定时间",330);
+        var box=Box(Clock.Format(Clock.Minute(Clock.Now.AddHours(1))),92,5);
+        w.Content=Col(T("输入恢复时间，已过的时刻按明天算。",13,Grey),
+            Pair(box,B("确认暂停",()=>{
+                int m=Clock.Parse(box.Text);
+                if(m<0){MessageBox.Show(w,"请填写有效时间，例如 14:30。");return;}
+                var until=Clock.Now.Date.AddMinutes(m);
+                Pause(until>Clock.Now?until:until.AddDays(1)); w.Close();
+            },1)).Gap(t:16)).Gap(18,18,18,18);
+        w.ShowDialog();
+    }
+    void Pause(DateTime until) {
+        plan.PauseUntil=until;
+        foreach(var r in plan.Items.Where(r=>r.Later<until))r.Later=default;
+        plan.Habits.Retain(plan.Items);
+        toast?.Close();
+        CancelNotices();
+        Save(); Hint(); today?.Draw();
+    }
+    void Open(bool add=false) {
+        today?.Close();
+        if(settings==null) {
+            settings=new Settings(plan,!started,Startup.Enabled,Commit,Trial);
+            settings.Closed+=(o,e)=>{
+                settings=null;
+                preview?.Close();
+                if(!started && !exiting)Quit();
+            };
+            settings.Show();
+        }
+        if(settings==null)return;
+        settings.WindowState=WindowState.Normal;
+        settings.Activate();
+        if(add && settings.IsEnabled)settings.Add();
+    }
+    void ShowHistory() {
+        Open();
+        settings?.ShowHistory();
+    }
+    internal void ShowToday() {
+        if(!started){Open();return;}
+        if(today!=null){today.Close();return;}
+        today=new Today(plan,()=>{Save();Hint();Sync();},()=>Open(),ShowHistory);
+        today.Closed+=(o,e)=>today=null;
+        today.Show();
+        today.Activate();
+    }
+    bool Commit(Plan next,bool startup) {
+        // A reminder may have been handled while the settings window was open.
+        next.Roll(Clock.Now);
+        next.PauseUntil=plan.PauseUntil;
+        foreach(var r in next.Items) {
+            var old=plan.Items.FirstOrDefault(x=>x.Id==r.Id);
+            if(old==null)continue;
+            r.Count=old.Count;r.Day=old.Day;r.Fired=old.Fired;
+            bool keep=r.Enabled && old.Enabled && r.Rule==old.Rule && r.Begin(next)==old.Begin(plan);
+            r.Completed=keep?old.Completed:default;
+            r.Pending=keep && old.Pending;
+            r.Skip=keep?old.Skip:default;
+            r.Later=keep && old.Later>Clock.Now && r.Active(next,old.Later) && !next.Silent(old.Later)?old.Later:default;
+        }
+        next.Habits=plan.Habits.Copy();
+        next.Habits.Rollover(Clock.Now);
+        next.Habits.Retain(next.Items);
+        try {
+            if(startup!=Startup.Enabled)Startup.Enabled=startup;
+            store.Save(next);
+        } catch(Exception e) {MessageBox.Show(settings,"保存失败，请检查设置和目录权限。\n"+e.Message,"歇一会儿");return false;}
+        var showing=warning?.Tasks ?? toast?.VisibleTasks;
+        var pending=showing?.Select(r=>r.Id).ToArray();
+        bool refreshingTrial=preview!=null;
+        today?.Close();toast?.Close();CancelNotices();
+        plan=next;started=true;last=Clock.Now;Hint();
+        if(pending!=null && !plan.Silent(last)) {
+            var items=plan.Items.Where(r=>r.Pending && pending.Contains(r.Id) && r.Active(plan,last)).ToArray();
+            if(items.Length>0) {
+                if(plan.ForceBreak)Warn(items);
+                else ShowToast(items);
+            }
+        } else if(refreshingTrial && plan.Items.Any(r=>r.Enabled))Trial(plan.Copy());
+        return true;
+    }
+    void Save() {
+        if(!started)return;
+        try {store.Save(plan);saveFailed=false;}
+        catch(Exception e) {
+            if(!saveFailed)MessageBox.Show("无法保存今日记录。\n"+e.Message,"歇一会儿");
+            saveFailed=true;
+        }
+    }
+    internal void Trial(Plan draft) {
+        if(warning!=null || rest!=null)return;
+        preview?.Close();
+        var items=draft.Items.Where(r=>r.Enabled).ToList();
+        if(draft.ForceBreak) {
+            preview=new BreakWarning(draft,items,true,accept=>{
+                if(accept)StartBreak(draft,items,true);
+            });
+        } else preview=new Toast(draft,items,()=>{},true);
+        preview.Closed+=(o,e)=>preview=null;
+        preview.Show();
+    }
+    void CancelNotices() {
+        warning?.Close();
+        preview?.Close();
+    }
+    void StartBreak(Plan p,List<Reminder> items,bool trial) {
+        if(rest!=null || exiting || locked || sleeping)return;
+        if(!trial && (p.Silent(Clock.Now) || (p.FullScreen && Native.Full())))return;
+        today?.Close();
+        var round=trial?null:plan.Habits.TakeBreak(items);
+        if(round!=null)Save();
+        rest=new BreakSession(p.BreakDuration,()=>{
+            bool completed=rest.Completed;
+            rest=null;
+            if(round==null || !completed)return;
+            plan.Habits.FinishBreak(round);
+            Save();Hint();today?.Draw();
+        });
+        rest.Start(BreakWarning.Describe(p,items),trial,p.Wallpaper);
+    }
+    void Warn(IEnumerable<Reminder> due) {
+        preview?.Close();
+        warning?.Close();
+        var items=due.ToList();
+        warning=new BreakWarning(plan,items,false,accept=>{
+            var pending=items.Where(x=>x.Pending).ToList();
+            if(pending.Count==0)return;
+            if(accept)StartBreak(plan,pending,false);
+            else {
+                foreach(var r in pending)plan.Dismiss(r);
+                Save();Hint();today?.Draw();
+            }
+        });
+        warning.Closed+=(o,e)=>warning=null;
+        warning.Show();
+    }
+    void ShowToast(IEnumerable<Reminder> due) {
+        var items=due.Distinct().ToArray();
+        toast?.Close();
+        if(items.Length==0)return;
+        toast=new Toast(plan,items,()=>{Save();Hint();today?.Draw();});
+        toast.Closed+=(o,e)=>toast=null;
+        toast.Show();
+    }
+    void Sync() {
+        if(toast!=null)ShowToast(toast.VisibleTasks.Where(r=>r.Pending));
+        if(warning!=null && !warning.Tasks.Any(r=>r.Pending))warning.Close();
+    }
+    void Hint() {
+        settings?.RefreshHabits(plan.Habits);
+        var now=Clock.Now;
+        var r=plan.Items.Where(x=>x.Enabled).OrderBy(x=>x.Upcoming(plan,now)).FirstOrDefault();
+        string tip=!started?"请先设置提醒":plan.PauseUntil>now?"暂停至 "+Clock.Label(plan.PauseUntil):
+            r==null?"暂无提醒":Clock.Label(r.Upcoming(plan,now))+" · "+(plan.Private?"该休息一下了":r.Name);
+        int count=plan.Items.Count(x=>x.Pending);
+        tray.Text="歇一会儿 · "+tip+(count>0?" · 待处理 "+count:"");
+    }
+    void Pump() {
+        if(signal.WaitOne(0))Open();
+        var now=Clock.Now;
+        if(!started || last==now)return;
+        bool gap=last.AddMinutes(1)!=now;
+        last=now;
+        bool blocked=locked||sleeping||gap||rest!=null||(plan.FullScreen && Native.Full());
+        bool changed=plan.Roll(now);
+        bool hadLater=plan.Items.Any(r=>r.Later!=default && r.Later<=now);
+        var due=plan.Tick(now,blocked);
+        if(blocked||plan.Silent(now)||changed) {toast?.Close();warning?.Close();}
+        if(due.Count>0) {
+            if(plan.ForceBreak)Warn(due);
+            else ShowToast(toast==null?due:toast.VisibleTasks.Concat(due));
+        }
+        if(changed || due.Count>0 || hadLater || saveFailed)Save();
+        Hint();today?.Draw();
+    }
+    void ResetClock() {
+        last=Clock.Now;
+        plan.Roll(last);
+        toast?.Close();CancelNotices();
+        Hint();today?.Draw();
+    }
+    void Session(object sender,SessionSwitchEventArgs e) {
+        ui.BeginInvoke(new Action(()=>{
+            if(e.Reason==SessionSwitchReason.SessionLock || e.Reason==SessionSwitchReason.RemoteDisconnect ||
+               e.Reason==SessionSwitchReason.ConsoleDisconnect)locked=true;
+            else if(e.Reason==SessionSwitchReason.SessionUnlock || e.Reason==SessionSwitchReason.RemoteConnect ||
+               e.Reason==SessionSwitchReason.ConsoleConnect)locked=false;
+            ResetClock();
+        }));
+    }
+    void Power(object sender,PowerModeChangedEventArgs e) {
+        if(e.Mode==PowerModes.StatusChange)return;
+        ui.BeginInvoke(new Action(()=>{sleeping=e.Mode==PowerModes.Suspend;ResetClock();}));
+    }
+    void TimeChanged(object sender,EventArgs e) => ui.BeginInvoke(new Action(()=>{
+        TimeZoneInfo.ClearCachedData();ResetClock();
+    }));
+    void DisplaysChanged(object sender,EventArgs e) => ui.BeginInvoke(new Action(()=>{
+        CancelNotices();
+        rest?.Stop();
+    }));
+    void Quit() {
+        exiting=true;
+        CancelNotices();
+        rest?.Stop();
+        tray.Visible=false;
+        Application.Current.Shutdown();
+    }
+    public void Dispose() {
+        timer.Stop();
+        SystemEvents.SessionSwitch-=Session;
+        SystemEvents.PowerModeChanged-=Power;
+        SystemEvents.TimeChanged-=TimeChanged;
+        SystemEvents.DisplaySettingsChanged-=DisplaysChanged;
+        rest?.Stop();
+        tray.Visible=false;
+        tray.Icon?.Dispose();tray.Dispose();menu.Dispose();
+    }
+}
+}
