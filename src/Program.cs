@@ -11,8 +11,8 @@ using System.Windows.Threading;
 using Forms=System.Windows.Forms;
 using static Rest.UI;
 
-[assembly:AssemblyVersion("1.1.0.0")]
-[assembly:AssemblyFileVersion("1.1.0.0")]
+[assembly:AssemblyVersion("1.2.0.0")]
+[assembly:AssemblyFileVersion("1.2.0.0")]
 [assembly:AssemblyProduct("TakeFive")]
 
 namespace Rest {
@@ -55,11 +55,13 @@ sealed class Host : IDisposable {
     readonly Forms.ContextMenuStrip menu=new Forms.ContextMenuStrip();
     readonly Store store;
     readonly IdleMonitor idle=new IdleMonitor();
+    readonly FocusDetector focus=new FocusDetector();
     Plan plan;
     DateTime last=Clock.Now;
     Settings settings;
     Today today;
     Pet pet;
+    string petHint;
     Toast toast;
     Window preview;
     BreakWarning warning;
@@ -81,7 +83,7 @@ sealed class Host : IDisposable {
         tray.MouseClick+=(o,e)=>{if(e.Button==Forms.MouseButtons.Left)ShowToday();};
         menu.Font=new System.Drawing.Font("Microsoft YaHei UI",10);
         menu.Opening+=(o,e)=>{BuildMenu();e.Cancel=false;};
-        BuildMenu();Hint();
+        UpdateFocus();BuildMenu();Hint();
         tray.Visible=true;
         SystemEvents.SessionSwitch+=Session;
         SystemEvents.PowerModeChanged+=Power;
@@ -103,6 +105,18 @@ sealed class Host : IDisposable {
         Add("新增提醒",()=>Open(true));
         menu.Items.Add(new Forms.ToolStripSeparator());
         if(started) {
+            if(plan.TimedMode(Clock.Now)) {
+                Add("结束"+Plan.ModeName(plan.Mode)+" · "+Clock.Label(plan.ModeUntil),()=>SetMode(FocusMode.None,default));
+                Add("延长 15 分钟",()=>SetMode(plan.Mode,plan.ModeUntil.AddMinutes(15)));
+            }
+            foreach(var mode in new[]{FocusMode.Game,FocusMode.Meeting}) {
+                var group=new Forms.ToolStripMenuItem(Plan.ModeName(mode)){Checked=plan.Automatic==mode || (mode==plan.Mode && plan.TimedMode(Clock.Now))};
+                foreach(int minutes in Plan.Presets(mode))
+                    group.DropDownItems.Add(Plan.DurationLabel(minutes),null,(o,e)=>ui.BeginInvoke(new Action(()=>SetMode(mode,Clock.Now.AddMinutes(minutes)))));
+                menu.Items.Add(group);
+            }
+            Add("游戏与会议设置",()=>{Open();settings?.ShowFocus();});
+            menu.Items.Add(new Forms.ToolStripSeparator());
             if(plan.PauseUntil>Clock.Now) Add("恢复提醒 · 原定 "+Clock.Label(plan.PauseUntil),()=>Pause(default));
             else {
                 Add("暂停 30 分钟",()=>Pause(Clock.Now.AddMinutes(30)));
@@ -114,6 +128,28 @@ sealed class Host : IDisposable {
         }
         Add("提醒设置",()=>Open());
         Add("退出",Quit);
+    }
+    internal void SetMode(FocusMode mode,DateTime until) {
+        if(!started)return;
+        plan.SetMode(mode,until);
+        UpdateFocus(true);
+    }
+    void UpdateFocus(bool changed=false) {
+        if(!started)return;
+        var now=Clock.Now;
+        if(plan.Mode!=FocusMode.None && !plan.TimedMode(now)) {
+            plan.SetMode(FocusMode.None,default);
+            changed=true;
+        }
+        var detected=rest==null?focus.Poll(plan):FocusMode.None;
+        if(!changed && detected==plan.Automatic)return;
+        plan.Automatic=detected;
+        if(plan.Focused(now)) {
+            if(warning!=null)plan.Withdraw(warning.Tasks);
+            if(toast!=null)plan.Withdraw(toast.VisibleTasks);
+            toast?.Close();CancelNotices();
+        }
+        Save();Hint();today?.Draw();
     }
     void PauseDialog() {
         var w=new Window();
@@ -139,7 +175,7 @@ sealed class Host : IDisposable {
     void Open(bool add=false) {
         today?.Close();
         if(settings==null) {
-            settings=new Settings(plan,!started,Startup.Enabled,Commit,Trial);
+            settings=new Settings(plan,!started,Startup.Enabled,Commit,Trial,SetMode);
             settings.Closed+=(o,e)=>{
                 settings=null;
                 preview?.Close();
@@ -172,6 +208,8 @@ sealed class Host : IDisposable {
         // A reminder may have been handled while the settings window was open.
         next.Roll(Clock.Now);
         next.PauseUntil=plan.PauseUntil;
+        next.SetMode(plan.Mode,plan.ModeUntil);
+        next.Automatic=plan.Automatic;
         next.IntervalAnchor=next.SmartIdle?plan.IntervalAnchor:default;
         next.PetX=plan.PetX;next.PetY=plan.PetY;
         foreach(var r in next.Items) {
@@ -182,7 +220,8 @@ sealed class Host : IDisposable {
             r.Completed=keep?old.Completed:default;
             r.Pending=keep && old.Pending;
             r.Skip=keep?old.Skip:default;
-            r.Later=keep && old.Later>Clock.Now && r.Active(next,old.Later) && !next.Silent(old.Later)?old.Later:default;
+            r.Later=keep && old.Later>Clock.Now && r.Active(next,old.Later) &&
+                (!next.Silent(old.Later) || next.TimedMode(old.Later))?old.Later:default;
         }
         next.Habits=plan.Habits.Copy();
         next.Habits.Rollover(Clock.Now);
@@ -195,7 +234,14 @@ sealed class Host : IDisposable {
         var pending=showing?.Select(r=>r.Id).ToArray();
         bool refreshingTrial=preview!=null;
         today?.Close();toast?.Close();CancelNotices();
-        plan=next;started=true;last=Clock.Now;CheckIdle();Hint();
+        plan=next;started=true;last=Clock.Now;UpdateFocus();CheckIdle();Hint();
+        if(plan.Focused(last)) {
+            if(pending!=null) {
+                plan.Withdraw(plan.Items.Where(r=>pending.Contains(r.Id)));
+                Save();Hint();
+            }
+            return true;
+        }
         if(pending!=null && !idle.Away && !plan.Silent(last)) {
             var items=plan.Items.Where(r=>r.Pending && pending.Contains(r.Id) && r.Active(plan,last)).ToArray();
             if(items.Length>0) {
@@ -214,7 +260,7 @@ sealed class Host : IDisposable {
         }
     }
     internal void Trial(Plan draft) {
-        if(warning!=null || rest!=null)return;
+        if(warning!=null || rest!=null || plan.Focused(Clock.Now))return;
         preview?.Close();
         var items=draft.Items.Where(r=>r.Enabled).ToList();
         if(draft.ForceBreak) {
@@ -231,7 +277,12 @@ sealed class Host : IDisposable {
     }
     void StartBreak(Plan p,List<Reminder> items,bool trial) {
         if(rest!=null || exiting || locked || sleeping)return;
-        if(!trial && (CheckIdle() || p.Silent(Clock.Now) || (p.FullScreen && Native.Full())))return;
+        UpdateFocus();
+        if(plan.Focused(Clock.Now)) {
+            if(!trial){plan.Withdraw(items);Save();Hint();today?.Draw();}
+            return;
+        }
+        if(!trial && (CheckIdle() || p.Silent(Clock.Now)))return;
         today?.Close();
         pet?.Hide();
         var round=trial?null:plan.Habits.TakeBreak(items);
@@ -278,26 +329,30 @@ sealed class Host : IDisposable {
             pet?.Close();pet=null;
             return;
         }
-        if(locked || sleeping || idle.Away || rest!=null || Native.Full()) {
+        if(locked || sleeping || idle.Away || plan.Focused(Clock.Now) || rest!=null || Native.Full()) {
             if(pet!=null && pet.IsVisible)pet.Hide();
             return;
         }
         if(pet==null) {
-            pet=new Pet(plan,(x,y)=>{plan.PetX=x;plan.PetY=y;Save();},ShowGarden);
+            pet=new Pet(plan,(x,y)=>{plan.PetX=x;plan.PetY=y;Save();},ShowGarden,()=>Open(),ShowToday);
             pet.Closed+=(o,e)=>pet=null;
         }
         if(!pet.IsVisible)pet.Show();
-        pet.Update(plan);
+        pet.Update(plan,petHint);
     }
     void Hint() {
-        SyncPet();
+        settings?.RefreshFocus(plan);
         settings?.RefreshHabits(plan.Habits,plan.IntervalAnchor);
         var now=Clock.Now;
         var r=plan.Items.Where(x=>x.Enabled).OrderBy(x=>x.Upcoming(plan,now)).FirstOrDefault();
-        string tip=!started?"请先设置提醒":plan.PauseUntil>now?"暂停至 "+Clock.Label(plan.PauseUntil):
-            idle.Away?"离席中 · 回来后重新计时":r==null?"暂无提醒":Clock.Label(r.Upcoming(plan,now))+" · "+(plan.Private?"该休息一下了":r.Name);
+        var next=r?.Upcoming(plan,now)??DateTime.MaxValue;
+        string tip=!started?"请先设置提醒":plan.Focused(now)?plan.FocusLabel(now):plan.PauseUntil>now?"暂停至 "+Clock.Label(plan.PauseUntil):
+            idle.Away?"离席中 · 回来后重新计时":next==DateTime.MaxValue?"暂无提醒":Clock.Label(next)+" · "+(plan.Private?"该休息一下了":r.Name);
         int count=plan.Items.Count(x=>x.Pending);
-        tray.Text="歇一会儿 · "+tip+(count>0?" · 待处理 "+count:"");
+        if(count>0 && !plan.Focused(now))tip+=" · 待处理 "+count;
+        tray.Text="歇一会儿 · "+tip;
+        petHint=started && plan.PauseUntil<=now && !idle.Away && next!=DateTime.MaxValue?"下次提醒  "+tip:tip;
+        SyncPet();
     }
     bool CheckIdle() {
         if(started && idle.Poll(plan,locked||sleeping)) {
@@ -308,13 +363,14 @@ sealed class Host : IDisposable {
     }
     void Pump() {
         if(signal.WaitOne(0))Open();
+        UpdateFocus();
         bool away=CheckIdle();
         if(plan.DesktopPet)SyncPet();
         var now=Clock.Now;
         if(!started || last==now)return;
         bool gap=last.AddMinutes(1)!=now;
         last=now;
-        bool blocked=away||locked||sleeping||gap||rest!=null||(plan.FullScreen && Native.Full());
+        bool blocked=away||locked||sleeping||gap||rest!=null||plan.Focused(now);
         bool changed=plan.Roll(now);
         bool hadLater=plan.Items.Any(r=>r.Later!=default && r.Later<=now);
         var due=plan.Tick(now,blocked);
@@ -327,6 +383,7 @@ sealed class Host : IDisposable {
         Hint();today?.Draw();
     }
     void ResetClock() {
+        UpdateFocus();
         CheckIdle();
         last=Clock.Now;
         plan.Roll(last);

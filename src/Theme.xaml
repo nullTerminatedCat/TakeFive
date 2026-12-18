@@ -114,4 +114,25 @@
       </Setter.Value>
     </Setter>
   </Style>
+  <ControlTemplate x:Key="PetTip" TargetType="ToolTip">
+    <Border Background="#FCFFFD" CornerRadius="12" BorderThickness="1" BorderBrush="#B7DACB" Padding="15,12">
+      <ContentPresenter/>
+    </Border>
+  </ControlTemplate>
+  <ControlTemplate x:Key="PetMenu" TargetType="ContextMenu">
+    <Border Background="White" BorderBrush="#C8DDD5" BorderThickness="1" CornerRadius="12" Padding="5">
+      <ItemsPresenter/>
+    </Border>
+  </ControlTemplate>
+  <ControlTemplate x:Key="PetEntry" TargetType="MenuItem">
+    <Border x:Name="tile" Background="Transparent" CornerRadius="8" Padding="13,9" MinWidth="145" Cursor="Hand">
+      <StackPanel Orientation="Horizontal">
+        <ContentPresenter ContentSource="Icon" VerticalAlignment="Center"/>
+        <TextBlock Text="{TemplateBinding Header}" Foreground="#174439" Margin="12,0,0,0" FontSize="14" VerticalAlignment="Center"/>
+      </StackPanel>
+    </Border>
+    <ControlTemplate.Triggers>
+      <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="tile" Property="Background" Value="#E1F5EE"/></Trigger>
+    </ControlTemplate.Triggers>
+  </ControlTemplate>
 </ResourceDictionary>

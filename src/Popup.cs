@@ -174,6 +174,12 @@ sealed class Today : FloatingPanel {
     void Dismiss(object sender,EventArgs e) => Close();
     public void Draw() {
         var now=Clock.Now;
+        if(plan.Focused(now)) {
+            Frame(Col(Landscape(Col(T(plan.FocusLabel(now),19,"White",true),
+                T("免打扰中 · 已隐藏提醒内容",13,"#FAFFFF").Gap(t:5)),86),
+                Pair(T("结束后恢复原有日程",13,Grey),B("提醒设置",()=>{Close();settings();},2)).Gap(10,12,6,4)));
+            return;
+        }
         int count=plan.Items.Sum(r=>r.Count);
         var d=plan.Habits.On(now);
         var top=Landscape(Col(T("习惯分  "+HabitView.ScoreText(d),20,"White",true),

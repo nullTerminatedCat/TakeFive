@@ -9,6 +9,10 @@ namespace Rest {
 public sealed class Plan {
     public int Start = 540, End = 1080, Days = 127;
     public bool Quiet, Private, Nearby, FullScreen, CenterPopup;
+    public bool AutoGame=true,AutoMeeting=true;
+    public FocusMode Mode;
+    public DateTime ModeUntil;
+    [XmlIgnore] public FocusMode Automatic;
     public bool ForceBreak;
     public string Wallpaper="rotate";
     public int PopupSeconds=60, BreakSeconds=300;
@@ -44,7 +48,21 @@ public sealed class Plan {
         p.Items = Items.Select(r => r.Copy()).ToList();
         return p;
     }
-    public bool Silent(DateTime time) => time < PauseUntil ||
+    public static string ModeName(FocusMode mode) => mode==FocusMode.Game?"游戏模式":"会议模式";
+    public static int[] Presets(FocusMode mode) => mode==FocusMode.Game?new[]{30,60,120}:new[]{15,30,60};
+    public static string DurationLabel(int minutes) => minutes<60?minutes+" 分钟":(minutes/60)+" 小时";
+    public bool TimedMode(DateTime now) => Mode!=FocusMode.None && now<ModeUntil;
+    public bool Focused(DateTime now) => TimedMode(now) || Automatic!=FocusMode.None;
+    public string FocusLabel(DateTime now) => TimedMode(now)?ModeName(Mode)+"至 "+Clock.Label(ModeUntil):
+        Automatic!=FocusMode.None?ModeName(Automatic)+" · 自动":null;
+    public void SetMode(FocusMode mode,DateTime until) {
+        Mode=mode;ModeUntil=mode==FocusMode.None?default:until;
+    }
+    public void Withdraw(IEnumerable<Reminder> tasks) {
+        foreach(var r in tasks)r.Pending=false;
+        Habits.Retain(Items);
+    }
+    public bool Silent(DateTime time) => time < PauseUntil || TimedMode(time) ||
         (Quiet && Clock.Minute(time) >= QuietStart && Clock.Minute(time) < QuietEnd);
     public bool Roll(DateTime today) {
         bool changed = Habits.Rollover(today);
@@ -86,7 +104,7 @@ public sealed class Plan {
             if(!r.Active(this, now) || r.Fired.Contains(now)) continue;
             if(!later && !r.Scheduled(this, now)) continue;
             r.Fired.Add(now);
-            if(blocked || Silent(now)) continue;
+            if(blocked || Automatic!=FocusMode.None || Silent(now)) continue;
             if(later)repeated.Add(r.Id);
             r.Pending = true;
             r.Later = DateTime.MinValue;
@@ -160,6 +178,7 @@ public sealed class Reminder {
     public DateTime Next(Plan p, DateTime after) {
         var start = after.AddMinutes(1);
         if(p.PauseUntil > start) start = p.PauseUntil;
+        if(p.TimedMode(start))start=p.ModeUntil;
         for(var day = start.Date; day <= start.Date.AddDays(8); day=day.AddDays(1)) {
             if(!Active(p,day.AddMinutes(Begin(p)))) continue;
             int first = Math.Max(Begin(p), day == start.Date ? Clock.Minute(start) : 0);

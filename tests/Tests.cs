@@ -24,6 +24,7 @@ class Tests {
             Logic();
             HabitChecks();
             IdleAndGarden();
+            FocusChecks();
             if(args.Contains("themes"))Themes();
             if(args.Contains("ui") || args.Contains("desktop"))Visuals(args.Contains("desktop"));
             Console.WriteLine($"Passed {count} checks.");
@@ -203,6 +204,53 @@ class Tests {
         p.PlantIndex=2;p.Habits.Points=5000;
         Check(Garden.Selected(p)==1 && Garden.Growth(5000,0)==5000 && Garden.Growth(5000,1)==0 &&
             Garden.Growth(16000,2)==5000,"mature trees retained, locked trees cannot be pinned");
+        var messages=new PetMessages();
+        var lines=Enumerable.Range(0,32).Select(i=>messages.Next()).ToArray();
+        Check(lines.Take(16).Distinct().Count()==16 && lines.Skip(16).Distinct().Count()==16 &&
+            lines[15]!=lines[16] && lines.All(s=>s.Length<=12),"sixteen non-repeating short encouragements per cycle");
+    }
+    static void FocusChecks() {
+        var p=SampleSchedule();
+        var detector=new FocusDetector();
+        Check(Enum.IsDefined(typeof(FocusMode),new FocusDetector().Poll(p)),"read actual Windows notification state");
+        var old=new Store(Path.GetFullPath("build/older-plan.xml")).Load();
+        Check(old.AutoGame && old.AutoMeeting && old.Mode==FocusMode.None && !old.FullScreen,"old plans keep full screen preference and acquire automatic modes");
+        Check(detector.Observe(p,0,true,At(10))==FocusMode.None,"ordinary full screen follows existing opt-in");
+        Check(detector.Observe(p,FocusDetector.Direct3D,false,At(10))==FocusMode.Game,"exclusive game detected");
+        Check(detector.Observe(p,0,false,At(10).AddSeconds(14))==FocusMode.Game &&
+            detector.Observe(p,0,false,At(10).AddSeconds(15))==FocusMode.None,"brief task switching protected, then auto release");
+        p.FullScreen=true;
+        var screenDetector=new FocusDetector();
+        screenDetector.Observe(p,0,true,At(10));
+        p.FullScreen=false;
+        Check(screenDetector.Observe(p,0,true,At(10))==FocusMode.None,"turning off generic fullscreen releases its hold");
+        p.FullScreen=true;
+        Check(detector.Observe(p,0,true,At(11))==FocusMode.Game &&
+            detector.Observe(p,FocusDetector.Presenting,true,At(11))==FocusMode.Meeting,"presentation wins over ordinary full screen");
+        p.AutoMeeting=p.AutoGame=p.FullScreen=false;
+        Check(detector.Observe(p,FocusDetector.Presenting,true,At(11))==FocusMode.None &&
+            detector.Observe(p,FocusDetector.Direct3D,true,At(11))==FocusMode.None,"automatic switches opt out immediately");
+        p.ForceBreak=true;
+        var notice=p.Tick(At(10),false);
+        p.SetMode(FocusMode.Meeting,At(11));p.Withdraw(notice);
+        Check(!p.Items[0].Pending && !p.Habits.Open.Any() && p.Habits.On(At(10)).Total==0,"active pre-break notice withdrawn without penalty");
+        Check(p.Items[1].Next(p,At(10))==At(15,30) && !p.Tick(At(10,30),false).Any() && !p.Habits.Open.Any(),
+            "timed meeting skips fixed task and predicts next eligible time");
+        p.Automatic=FocusMode.Game;
+        var store=new Store(Path.GetFullPath("build/modes.xml"));store.Save(p);p=store.Load();
+        Check(p.TimedMode(At(10,59)) && p.Mode==FocusMode.Meeting && !p.AutoGame && !p.AutoMeeting &&
+            p.Automatic==FocusMode.None,"restart retains only timed session and preferences");
+        Check(!p.Focused(At(11)) && p.Tick(At(11),false).Single()==p.Items[0],"scheduled time at end is eligible, no missed backlog");
+        p.Complete(p.Items[0],At(11));
+        p.Automatic=FocusMode.Game;
+        Check(!p.Tick(At(12),false).Any() && p.Habits.Streak==1 && p.Habits.Open.Count==0,"game suppresses force break without harming streak");
+        p.SetMode(FocusMode.Meeting,At(14));p.SetMode(FocusMode.None,default);
+        Check(p.Focused(At(13)),"ending manual mode retains automatic protection");
+        p.Automatic=FocusMode.None;
+        p.PauseUntil=At(14);p.SetMode(FocusMode.Game,At(13,45));
+        Check(p.Items[0].Next(p,At(13))==At(14) && p.Silent(At(13,55)),"normal pause remains independent of modes");
+        p.SetMode(FocusMode.Game,At(1).AddDays(1));p.Roll(At(0).AddDays(1));
+        Check(p.Focused(At(0,30).AddDays(1)) && !p.Focused(At(1).AddDays(1)),"timed mode spans midnight");
     }
     static void Themes() {
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
@@ -247,7 +295,9 @@ class Tests {
         Check(Find<TextBlock>(w).Any(t=>t.Text=="柠檬  ·  结果"),"final harvest");
         var fg=Native.GetForegroundWindow();
         saved.PetX=-99999;saved.PetY=-99999;saved.Habits.Points=7999;
-        var pet=new Pet(saved,(x,y)=>{},()=>{});
+        string opened=null;
+        Pet Companion() => new Pet(saved,(x,y)=>{},()=>opened="休息花园",()=>opened="提醒设置",()=>opened="今日提醒");
+        var pet=Companion();
         Preview(pet,"pet");
         Check(pet.Left>-99999 && pet.Top>-99999 && !pet.ShowActivated && !pet.ShowInTaskbar &&
             (Native.GetWindowLong(new WindowInteropHelper(pet).Handle,-20)&0x08000000)!=0,"pet safely repositions and does not activate");
@@ -259,6 +309,56 @@ class Tests {
         Check(Find<TextBlock>(pet).Any(t=>t.Text.Contains("樱桃 · 开花")) && Native.GetForegroundWindow()==fg,
             "growth animation reports new stage without stealing focus");
         pet.Hide();pet.Show();pet.Close();
+        var area=SystemParameters.WorkArea;
+        saved.PetX=area.Left+80;saved.PetY=area.Top+100;
+        saved.PlantIndex=0;saved.Habits.Points=0;
+        pet=Companion();
+        Preview(pet,"pet-seed");
+        double baseline=pet.Top+pet.Height;
+        int expected=122;
+        foreach(int total in new[]{0,100,300,800,1500,3000,5000}) {
+            saved.Habits.Points=total;
+            pet.Update(saved);pet.UpdateLayout();
+            var art=Find<Viewbox>(pet).Single();
+            Check(art.Width==expected && art.Height==expected && pet.Width>=expected &&
+                pet.Height>=expected+46 && Math.Abs(pet.Top+pet.Height-baseline)<1.1,
+                "proportional desktop growth with stable base at "+total);
+            expected+=6;
+        }
+        pet.Close();
+        pet=Companion();
+        Preview(pet,"pet-mature");
+        Check(Math.Abs(pet.Top+pet.Height-baseline)<1.1,"mature companion restores at seed baseline");
+        saved.PlantIndex=1;pet.Update(saved);pet.UpdateLayout();
+        Check(Find<Viewbox>(pet).Single().Width==122 && Math.Abs(pet.Top-saved.PetY)<1.1,
+            "switching to a new seed restores original size and position");
+        var tip=(ToolTip)((Grid)pet.Content).ToolTip;
+        pet.Update(saved,"下次提醒  15:30 · 喝水");
+        tip.Opacity=0;tip.PlacementTarget=pet;tip.IsOpen=true;tip.UpdateLayout();
+        Check(Find<TextBlock>(tip).Any(t=>t.Text=="下次提醒  15:30 · 喝水") &&
+            Find<TextBlock>(tip).All(t=>t.Text.Length>0),"hover displays upcoming time and an encouragement");
+        pet.Update(saved,"暂停至 16:30");
+        Check(Find<TextBlock>(tip).Any(t=>t.Text=="暂停至 16:30") && !Find<TextBlock>(tip).Any(t=>t.Text.Contains("喝水")),
+            "hover updates existing tip without stale task names");
+        tip.IsOpen=false;
+        pet.Interact();
+        var speech=Find<TextBlock>(pet).First(t=>t.Text.Contains("5000 分"));
+        Check(speech.Text.Contains("樱桃"),"tap shows tree and points");
+        pet.Interact();
+        string encouragement=speech.Text;
+        Check(encouragement.Length>0 && !encouragement.Contains("5000 分"),"second tap shows encouragement");
+        pet.Interact();
+        Check(speech.Text!=encouragement && saved.Habits.Points==5000,"heart interaction rotates text without awarding points");
+        var menu=pet.ContextMenu;
+        menu.ApplyTemplate();
+        Check(menu.Items.Count==3,"three desktop shortcuts");
+        foreach(MenuItem entry in menu.Items) {
+            entry.ApplyTemplate();
+            entry.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background,new Action(()=>{}));
+            Check(opened==(string)entry.Header && Find<TextBlock>(entry).Any(x=>x.Text==opened),"pet menu routes "+opened);
+        }
+        pet.Close();
         Click(w,"我的提醒");w.Close();app.Shutdown();
     }
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
@@ -292,6 +392,7 @@ class Tests {
         UI.Theme();
         var p=Plan.Defaults();
         p.Roll(Clock.Now);
+        ModeUI(p.Copy());
         bool saved=false;
         Plan trial=null,committed=null;
         var w=new Settings(p,true,false,(draft,startup)=>{saved=startup;committed=draft;return true;},draft=>trial=draft);
@@ -426,6 +527,52 @@ class Tests {
             }
         }
         app.Shutdown();
+    }
+    static void ModeUI(Plan p) {
+        Settings w=null;
+        Plan saved=null;
+        w=new Settings(p,false,false,(draft,startup)=>{saved=draft;return true;},draft=>{},(mode,until)=>{
+            p.SetMode(mode,until);w.RefreshFocus(p);
+        });
+        Preview(w,"main-modes");
+        Click(w,"游戏与会议");Capture(w,"modes");
+        Click(w,"2 小时");
+        Check(p.Mode==FocusMode.Game && p.ModeUntil>Clock.Now.AddMinutes(118),"start windowed game manually");
+        Click(w,"15 分钟");Capture(w,"meeting");
+        Check(p.Mode==FocusMode.Meeting && !Find<Button>(w).Single(b=>b.Content as string=="试弹一次").IsEnabled,
+            "manual meeting replaces game and disables preview");
+        var until=p.ModeUntil;
+        Click(w,"延长 15 分钟");
+        Check(p.ModeUntil==until.AddMinutes(15),"extend from original deadline");
+        var today=new Today(p,()=>{},()=>{});
+        Preview(today,"meeting-today");
+        Check(!Find<TextBlock>(today).Any(t=>p.Items.Any(r=>r.Name==t.Text)),"meeting panel hides private tasks");
+        today.Close();
+        Find<CheckBox>(w).Single(c=>c.Content as string=="自动识别独占全屏游戏").IsChecked=false;
+        Click(w,"保存设置");
+        Check(!saved.AutoGame && saved.AutoMeeting && saved.ModeUntil==p.ModeUntil,"saving detection preferences keeps live timer");
+        Click(w,"结束模式");
+        Check(!p.Focused(Clock.Now) && Find<Button>(w).Single(b=>b.Content as string=="试弹一次").IsEnabled,"end mode immediately");
+        w.Close();
+        var path=Path.GetFullPath("build/focus-host.xml");
+        p.AutoMeeting=p.AutoGame=false;
+        var store=new Store(path);store.Save(p);
+        using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset))
+        using(var host=new Host(signal,path)) {
+            var draft=p.Copy();draft.ForceBreak=true;
+            var style=new Style(typeof(BreakWarning));
+            style.Setters.Add(new Setter(Window.OpacityProperty,0d));
+            Application.Current.Resources[typeof(BreakWarning)]=style;
+            host.Trial(draft);
+            Check(Application.Current.Windows.OfType<BreakWarning>().Any(),"preview visible before mode starts");
+            host.SetMode(FocusMode.Meeting,Clock.Now.AddMinutes(30));
+            host.Trial(draft);
+            Check(!Application.Current.Windows.OfType<BreakWarning>().Any() && store.Load().Mode==FocusMode.Meeting,
+                "entering meeting closes and blocks pre-break windows");
+            host.SetMode(FocusMode.None,default);
+            Check(store.Load().Mode==FocusMode.None,"end mode persisted");
+            Application.Current.Resources.Remove(typeof(BreakWarning));
+        }
     }
     static void BreakChecks(Plan p) {
         int declined=0,accepted=0;
