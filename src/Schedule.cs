@@ -15,6 +15,13 @@ public sealed class Plan {
     [XmlIgnore] public int PopupDuration => Math.Max(10,Math.Min(600,PopupSeconds));
     [XmlIgnore] public int BreakDuration => Math.Max(1,Math.Min(3600,BreakSeconds));
     public bool Plant = true;
+    public int PlantIndex;
+    public bool DesktopPet;
+    public double PetX=double.NaN, PetY=double.NaN;
+    public DateTime IntervalAnchor;
+    public bool SmartIdle = true;
+    public int IdleMinutes = 5;
+    [XmlIgnore] public int IdleThreshold => Math.Max(1,Math.Min(60,IdleMinutes));
     public int QuietStart = 720, QuietEnd = 810;
     public DateTime PauseUntil;
     public HabitBook Habits=new HabitBook();
@@ -41,6 +48,7 @@ public sealed class Plan {
         (Quiet && Clock.Minute(time) >= QuietStart && Clock.Minute(time) < QuietEnd);
     public bool Roll(DateTime today) {
         bool changed = Habits.Rollover(today);
+        if(IntervalAnchor.Date!=today.Date)IntervalAnchor=default;
         foreach(var r in Items.Where(x => x.Day != today.Date)) {
             r.Day = today.Date;
             r.Count = 0;
@@ -50,6 +58,21 @@ public sealed class Plan {
             changed = true;
         }
         return changed;
+    }
+
+    public void BeginAbsence(DateTime since) {
+        // Withdraw unanswered notices offered while the user was already away.
+        var unseen=new HashSet<string>(Habits.Open.Where(x=>x.At>=since).SelectMany(x=>x.Tasks));
+        foreach(var r in Items.Where(x=>unseen.Contains(x.Id))) {
+            r.Pending=false;
+            r.Later=default;
+        }
+        Habits.Retain(Items);
+    }
+    public void ReturnFromAbsence(DateTime now) {
+        IntervalAnchor=now;
+        foreach(var r in Items.Where(x=>!x.Fixed))r.Later=r.Skip=default;
+        Habits.Retain(Items);
     }
 
     // Called once per local minute. Never replay a range of missed reminders.
@@ -120,8 +143,13 @@ public sealed class Reminder {
         ((Own ? Days : p.Days) & (1 << (((int)t.DayOfWeek+6)%7))) != 0 &&
         Clock.Minute(t) >= Begin(p) && Clock.Minute(t) < Stop(p);
 
-    int Anchor(Plan p, DateTime t) =>
-        Reset && Completed.Date == t.Date && Clock.Minute(Completed) >= Begin(p) ? Clock.Minute(Completed) : Begin(p);
+    int Anchor(Plan p, DateTime t) {
+        int anchor=Begin(p);
+        if(Reset && Completed.Date==t.Date)anchor=Math.Max(anchor,Clock.Minute(Completed));
+        if(p.SmartIdle && p.IntervalAnchor.Date==t.Date)
+            anchor=Math.Max(anchor,Clock.Minute(p.IntervalAnchor));
+        return anchor;
+    }
 
     public bool Scheduled(Plan p, DateTime t) {
         if(t == Skip) return false;

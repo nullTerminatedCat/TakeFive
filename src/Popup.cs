@@ -33,7 +33,7 @@ public static class Native {
 
 abstract class FloatingPanel : Window {
     readonly bool centered;
-    protected FloatingPanel(bool silent,bool centered=false) {
+    protected FloatingPanel(bool silent,bool centered=false,bool movable=false) {
         this.centered=centered;
         UI.WindowStyle(this,"歇一会儿",silent?424:446);
         WindowStartupLocation=WindowStartupLocation.Manual;
@@ -49,8 +49,10 @@ abstract class FloatingPanel : Window {
             Native.SetWindowLong(h,-20,Native.GetWindowLong(h,-20)|0x08000000|0x80);
             HwndSource.FromHwnd(h).AddHook(NoFocus);
         };
-        SizeChanged+=(o,e)=>Position();
-        Loaded+=(o,e)=>Position();
+        if(!movable) {
+            SizeChanged+=(o,e)=>Position();
+            Loaded+=(o,e)=>Position();
+        }
     }
     void Position() {
         var area=SystemParameters.WorkArea;
@@ -160,8 +162,9 @@ sealed class Toast : FloatingPanel {
 
 sealed class Today : FloatingPanel {
     readonly Plan plan;
-    readonly Action changed,settings,history;
-    public Today(Plan p,Action changed,Action settings,Action history=null):base(false) {
+    readonly Action changed,settings,history,garden;
+    public Today(Plan p,Action changed,Action settings,Action history=null,Action garden=null):base(false) {
+        this.garden=garden??settings;
         plan=p;this.changed=changed;this.settings=settings;this.history=history??settings;
         Deactivated+=Dismiss;
         // Closing the active panel also deactivates it. Don't re-enter Close.
@@ -169,20 +172,6 @@ sealed class Today : FloatingPanel {
         Draw();
     }
     void Dismiss(object sender,EventArgs e) => Close();
-    static Canvas Sprout(int count) {
-        var plant=new Canvas{Width=66,Height=68};
-        int leaves=Math.Min(8,count);
-        var stem=new Line{X1=33,Y1=58,X2=33,Y2=51-leaves*5,Stroke=Color(Green),StrokeThickness=2};
-        plant.Children.Add(stem);
-        for(int i=0;i<leaves;i++) {
-            var leaf=new Ellipse{Width=22,Height=10,Fill=Color(i%2==0?"#58AE74":Green),
-                RenderTransform=new System.Windows.Media.RotateTransform(i%2==0?28:-28,11,5)};
-            Canvas.SetLeft(leaf,i%2==0?12:32);Canvas.SetTop(leaf,42-i*5);plant.Children.Add(leaf);
-        }
-        var pot=new System.Windows.Shapes.Path{Data=System.Windows.Media.Geometry.Parse("M19,52 L47,52 L43,67 L23,67 Z"),Fill=Color("#DD9569")};
-        plant.Children.Add(pot);
-        return plant;
-    }
     public void Draw() {
         var now=Clock.Now;
         int count=plan.Items.Sum(r=>r.Count);
@@ -190,7 +179,7 @@ sealed class Today : FloatingPanel {
         var top=Landscape(Col(T("习惯分  "+HabitView.ScoreText(d),20,"White",true),
             T(plan.PauseUntil>now?"暂停至 "+Clock.Label(plan.PauseUntil):plan.Silent(now)?"午休免打扰":
                 $"今日 +{d.Points} 积分   ·   连续 {plan.Habits.Streak} 轮",13,"#FAFFFF").Gap(t:5)),
-            86,plan.Plant?Card(Sprout(Math.Max(count,d.Timely+d.Late)),0,"#DBF6EDE0",24):null,d.Score);
+            86,plan.Plant?Garden.Mini(plan,()=>{Close();garden();}):null,d.Score);
         var list=Col();
         foreach(var r in plan.Items.Where(r=>r.Enabled).OrderByDescending(r=>r.Pending).ThenBy(r=>r.Upcoming(plan,now))) {
             var n=r.Upcoming(plan,now);

@@ -23,13 +23,14 @@ class Tests {
         try {
             Logic();
             HabitChecks();
+            IdleAndGarden();
             if(args.Contains("themes"))Themes();
             if(args.Contains("ui") || args.Contains("desktop"))Visuals(args.Contains("desktop"));
             Console.WriteLine($"Passed {count} checks.");
             return 0;
         } catch(Exception e) {
             var cause=e.GetBaseException();
-            Console.WriteLine(cause.GetType().FullName);
+            Console.WriteLine(cause.GetType().FullName+" "+cause.Message);
             Console.WriteLine(cause.StackTrace);
             return 1;
         }
@@ -156,14 +157,63 @@ class Tests {
         Check(p.Habits.Points==10 && p.Habits.Open.Count==0,"manual task confirmations after force break do not award twice");
         Check(new[]{0,59,60,79,80,94,95,100}.Select(x=>HabitView.Theme(x)).SequenceEqual(new[]{0,0,1,1,2,2,3,3}),"scene score boundaries");
     }
+    static void IdleAndGarden() {
+        var old=new Store(Path.GetFullPath("build/older-plan.xml")).Load();
+        Check(old.SmartIdle && old.IdleThreshold==5 && old.Plant && old.PlantIndex==0,"safe defaults for old XML");
+        var p=SampleSchedule();
+        var water=p.Items[0];
+        var fixedTask=p.Items[1];
+        var idle=new IdleMonitor();
+        new IdleMonitor().Poll(p.Copy(),false);
+        Check(!idle.Observe(p,At(9,59),300000,299999,false) && !idle.Away,"short pauses ignored");
+        p.Tick(At(10),false);
+        Check(idle.Observe(p,At(10,2),600000,300000,false) && idle.Away && !water.Pending &&
+            !p.Habits.Open.Any(),"unseen reminder withdrawn at threshold");
+        Check(!idle.Observe(p,At(10,10),1080000,780000,false) && idle.Away,"long absence entered once");
+        Check(idle.Observe(p,At(10,20).AddSeconds(37),1717000,200,false) && !idle.Away &&
+            water.Next(p,At(10,20))==At(11,20) && fixedTask.Next(p,At(10,20))==At(10,30),"return anchors intervals only");
+        Check(!idle.Observe(p,At(10,21),1740000,1000,false) && p.IntervalAnchor==At(10,20) &&
+            p.Habits.Points==0 && p.Habits.On(At(10)).Total==0 && water.Count==0,"no repeated reset or invented points");
+        Check(p.Tick(At(10,30),false).Single()==fixedTask && !p.Tick(At(11),false).Any() &&
+            p.Tick(At(11,20),false).Single()==water,"actual schedule agrees with next time");
+        water.Snooze(p,At(11,20),30);
+        idle.Observe(p,At(11,21),6000000,0,true);
+        idle.Observe(p,At(11,29),6480000,0,false);
+        Check(water.Upcoming(p,At(11,29))==At(12,29) && fixedTask.Pending && p.IntervalAnchor==At(11,29),
+            "resume after suspend cancels interval snooze and retains prior fixed task");
+        water.Reset=true;water.Completed=At(11,40);
+        Check(water.Next(p,At(11,40))==At(12,40),"later completion takes precedence");
+        p.Habits.Points=5310;p.PlantIndex=1;
+        var store=new Store(Path.GetFullPath("build/garden.xml"));
+        store.Save(p);p=store.Load();
+        Check(p.IntervalAnchor==At(11,29) && Garden.Selected(p)==1 &&
+            Garden.Stage(Garden.Growth(p.Habits.Points,1))==2,"return and tree selection survive restart");
+        p.Roll(At(10).AddDays(1));
+        Check(p.Items[0].Next(p,At(18))==At(10).AddDays(1) && p.IntervalAnchor==default,
+            "new day resets the interval anchor");
+        p=SampleSchedule();p.IdleMinutes=1;
+        idle.Observe(p,At(10),7000000,60000,false);
+        Check(idle.Away && !p.Tick(At(10),idle.Away).Any() && !p.Habits.Open.Any(),"custom threshold blocks due round");
+        p.SmartIdle=false;
+        idle.Observe(p,At(10,1),7060000,0,false);
+        Check(!idle.Away && p.IntervalAnchor==default && !idle.Observe(p,At(11),9000000,999999,false),
+            "disabling while away does not create a return");
+        Check(new[]{0,99,100,299,300,799,800,1499,1500,2999,3000,4999,5000}.Select(Garden.Stage)
+            .SequenceEqual(new[]{0,0,1,1,2,2,3,3,4,4,5,5,6}),"seven garden growth stages");
+        p.PlantIndex=2;p.Habits.Points=5000;
+        Check(Garden.Selected(p)==1 && Garden.Growth(5000,0)==5000 && Garden.Growth(5000,1)==0 &&
+            Garden.Growth(16000,2)==5000,"mature trees retained, locked trees cannot be pinned");
+    }
     static void Themes() {
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
         UI.Theme();
         var p=Plan.Defaults();
-        var w=new Settings(p,false,false,(draft,startup)=>true,draft=>{});
+        Plan saved=null;
+        var w=new Settings(p,false,false,(draft,startup)=>{saved=draft;return true;},draft=>{});
         w.ShowActivated=false;w.ShowInTaskbar=false;w.Opacity=0;w.Show();
         Click(w,"习惯记录");
         Capture(w,"habits-empty");
+        Click(w,"休息花园");Capture(w,"garden-seed");Click(w,"习惯记录");
         var book=p.Habits;
         for(int i=6;i>=0;i--) {
             if(i==4 || i==3)continue;
@@ -178,6 +228,37 @@ class Tests {
         }
         Click(w,"回到今天");
         Check(Find<TextBlock>(w).Any(t=>t.Text.Contains("97 分")),"return from scene preview");
+        Click(w,"休息花园");Capture(w,"garden");
+        void Tree(string name) {
+            var b=Find<Button>(w).Single(x=>System.Windows.Automation.AutomationProperties.GetName(x)==name);
+            b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));w.UpdateLayout();
+        }
+        Tree("樱桃");Capture(w,"garden-locked");
+        Check(!Find<Button>(w).Any(x=>x.IsVisible && x.Content as string=="选为伙伴"),"locked tree preview only");
+        book.Points=8200;w.RefreshHabits(book);w.UpdateLayout();
+        Click(w,"选为伙伴");Capture(w,"garden-bloom");
+        Check(Find<TextBlock>(w).Any(t=>t.Text=="樱桃  ·  开花") && p.PlantIndex==0,"live growth refresh and isolated pin draft");
+        var toggle=Find<CheckBox>(w).Single(c=>c.Content as string=="桌面树宠");
+        Check(!toggle.On(),"pet is opt-in");
+        toggle.IsChecked=true;toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Click(w,"保存设置");
+        Check(saved!=null && saved.DesktopPet && saved.PlantIndex==1,"save selected companion");
+        Tree("柠檬");book.Points=15010;w.RefreshHabits(book);Capture(w,"garden-ripe");
+        Check(Find<TextBlock>(w).Any(t=>t.Text=="柠檬  ·  结果"),"final harvest");
+        var fg=Native.GetForegroundWindow();
+        saved.PetX=-99999;saved.PetY=-99999;saved.Habits.Points=7999;
+        var pet=new Pet(saved,(x,y)=>{},()=>{});
+        Preview(pet,"pet");
+        Check(pet.Left>-99999 && pet.Top>-99999 && !pet.ShowActivated && !pet.ShowInTaskbar &&
+            (Native.GetWindowLong(new WindowInteropHelper(pet).Handle,-20)&0x08000000)!=0,"pet safely repositions and does not activate");
+        saved.Habits.Points+=10;pet.Update(saved);
+        var frame=new DispatcherFrame();
+        var wait=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(360)};
+        wait.Tick+=(o,e)=>{wait.Stop();frame.Continue=false;};
+        wait.Start();Dispatcher.PushFrame(frame);Capture(pet,"pet-reward");
+        Check(Find<TextBlock>(pet).Any(t=>t.Text.Contains("樱桃 · 开花")) && Native.GetForegroundWindow()==fg,
+            "growth animation reports new stage without stealing focus");
+        pet.Hide();pet.Show();pet.Close();
         Click(w,"我的提醒");w.Close();app.Shutdown();
     }
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
@@ -216,6 +297,11 @@ class Tests {
         var w=new Settings(p,true,false,(draft,startup)=>{saved=startup;committed=draft;return true;},draft=>trial=draft);
         Preview(w,"main");
         Click(w,"时间与偏好");Capture(w,"time");
+        var smart=Find<CheckBox>(w).Single(x=>x.Content as string=="智能离席检测");
+        var threshold=Find<TextBox>(w).Single(x=>x.IsVisible && x.MaxLength==2);
+        smart.IsChecked=false;
+        Check(!threshold.IsEnabled,"idle threshold disabled by switch");
+        smart.IsChecked=true;threshold.Text="12";
         var choices=Find<RadioButton>(w).Where(x=>x.GroupName=="PopupPosition").ToArray();
         Check(choices.Length==2 && choices[0].IsChecked==true && !p.CenterPopup,"bottom right by default");
         choices[1].IsChecked=true;
@@ -244,6 +330,7 @@ class Tests {
         store.Save(committed);
         var restored=store.Load();
         Check(restored.CenterPopup,"center preference persisted");
+        Check(restored.SmartIdle && restored.IdleMinutes==12,"idle threshold persisted");
         Check(restored.ForceBreak && restored.PopupDuration==95 && restored.BreakDuration==47,"seconds persist");
         Check(restored.Wallpaper==Wallpapers.Names[1],"wallpaper selection persisted");
         BreakChecks(restored);

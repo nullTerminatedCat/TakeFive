@@ -11,6 +11,10 @@ using System.Windows.Threading;
 using Forms=System.Windows.Forms;
 using static Rest.UI;
 
+[assembly:AssemblyVersion("1.1.0.0")]
+[assembly:AssemblyFileVersion("1.1.0.0")]
+[assembly:AssemblyProduct("TakeFive")]
+
 namespace Rest {
 static class Program {
     [STAThread] public static void Main() {
@@ -50,10 +54,12 @@ sealed class Host : IDisposable {
     readonly Forms.NotifyIcon tray=new Forms.NotifyIcon();
     readonly Forms.ContextMenuStrip menu=new Forms.ContextMenuStrip();
     readonly Store store;
+    readonly IdleMonitor idle=new IdleMonitor();
     Plan plan;
     DateTime last=Clock.Now;
     Settings settings;
     Today today;
+    Pet pet;
     Toast toast;
     Window preview;
     BreakWarning warning;
@@ -93,6 +99,7 @@ sealed class Host : IDisposable {
         }
         Add("今日提醒",ShowToday);
         Add("习惯记录",ShowHistory);
+        Add("休息花园",ShowGarden);
         Add("新增提醒",()=>Open(true));
         menu.Items.Add(new Forms.ToolStripSeparator());
         if(started) {
@@ -149,10 +156,14 @@ sealed class Host : IDisposable {
         Open();
         settings?.ShowHistory();
     }
+    void ShowGarden() {
+        Open();
+        settings?.ShowGarden();
+    }
     internal void ShowToday() {
         if(!started){Open();return;}
         if(today!=null){today.Close();return;}
-        today=new Today(plan,()=>{Save();Hint();Sync();},()=>Open(),ShowHistory);
+        today=new Today(plan,()=>{Save();Hint();Sync();},()=>Open(),ShowHistory,ShowGarden);
         today.Closed+=(o,e)=>today=null;
         today.Show();
         today.Activate();
@@ -161,6 +172,8 @@ sealed class Host : IDisposable {
         // A reminder may have been handled while the settings window was open.
         next.Roll(Clock.Now);
         next.PauseUntil=plan.PauseUntil;
+        next.IntervalAnchor=next.SmartIdle?plan.IntervalAnchor:default;
+        next.PetX=plan.PetX;next.PetY=plan.PetY;
         foreach(var r in next.Items) {
             var old=plan.Items.FirstOrDefault(x=>x.Id==r.Id);
             if(old==null)continue;
@@ -182,8 +195,8 @@ sealed class Host : IDisposable {
         var pending=showing?.Select(r=>r.Id).ToArray();
         bool refreshingTrial=preview!=null;
         today?.Close();toast?.Close();CancelNotices();
-        plan=next;started=true;last=Clock.Now;Hint();
-        if(pending!=null && !plan.Silent(last)) {
+        plan=next;started=true;last=Clock.Now;CheckIdle();Hint();
+        if(pending!=null && !idle.Away && !plan.Silent(last)) {
             var items=plan.Items.Where(r=>r.Pending && pending.Contains(r.Id) && r.Active(plan,last)).ToArray();
             if(items.Length>0) {
                 if(plan.ForceBreak)Warn(items);
@@ -218,8 +231,9 @@ sealed class Host : IDisposable {
     }
     void StartBreak(Plan p,List<Reminder> items,bool trial) {
         if(rest!=null || exiting || locked || sleeping)return;
-        if(!trial && (p.Silent(Clock.Now) || (p.FullScreen && Native.Full())))return;
+        if(!trial && (CheckIdle() || p.Silent(Clock.Now) || (p.FullScreen && Native.Full())))return;
         today?.Close();
+        pet?.Hide();
         var round=trial?null:plan.Habits.TakeBreak(items);
         if(round!=null)Save();
         rest=new BreakSession(p.BreakDuration,()=>{
@@ -259,22 +273,48 @@ sealed class Host : IDisposable {
         if(toast!=null)ShowToast(toast.VisibleTasks.Where(r=>r.Pending));
         if(warning!=null && !warning.Tasks.Any(r=>r.Pending))warning.Close();
     }
+    void SyncPet() {
+        if(!started || !plan.DesktopPet || exiting) {
+            pet?.Close();pet=null;
+            return;
+        }
+        if(locked || sleeping || idle.Away || rest!=null || Native.Full()) {
+            if(pet!=null && pet.IsVisible)pet.Hide();
+            return;
+        }
+        if(pet==null) {
+            pet=new Pet(plan,(x,y)=>{plan.PetX=x;plan.PetY=y;Save();},ShowGarden);
+            pet.Closed+=(o,e)=>pet=null;
+        }
+        if(!pet.IsVisible)pet.Show();
+        pet.Update(plan);
+    }
     void Hint() {
-        settings?.RefreshHabits(plan.Habits);
+        SyncPet();
+        settings?.RefreshHabits(plan.Habits,plan.IntervalAnchor);
         var now=Clock.Now;
         var r=plan.Items.Where(x=>x.Enabled).OrderBy(x=>x.Upcoming(plan,now)).FirstOrDefault();
         string tip=!started?"请先设置提醒":plan.PauseUntil>now?"暂停至 "+Clock.Label(plan.PauseUntil):
-            r==null?"暂无提醒":Clock.Label(r.Upcoming(plan,now))+" · "+(plan.Private?"该休息一下了":r.Name);
+            idle.Away?"离席中 · 回来后重新计时":r==null?"暂无提醒":Clock.Label(r.Upcoming(plan,now))+" · "+(plan.Private?"该休息一下了":r.Name);
         int count=plan.Items.Count(x=>x.Pending);
         tray.Text="歇一会儿 · "+tip+(count>0?" · 待处理 "+count:"");
     }
+    bool CheckIdle() {
+        if(started && idle.Poll(plan,locked||sleeping)) {
+            if(idle.Away){toast?.Close();CancelNotices();}
+            Save();Hint();today?.Draw();
+        }
+        return idle.Away;
+    }
     void Pump() {
         if(signal.WaitOne(0))Open();
+        bool away=CheckIdle();
+        if(plan.DesktopPet)SyncPet();
         var now=Clock.Now;
         if(!started || last==now)return;
         bool gap=last.AddMinutes(1)!=now;
         last=now;
-        bool blocked=locked||sleeping||gap||rest!=null||(plan.FullScreen && Native.Full());
+        bool blocked=away||locked||sleeping||gap||rest!=null||(plan.FullScreen && Native.Full());
         bool changed=plan.Roll(now);
         bool hadLater=plan.Items.Any(r=>r.Later!=default && r.Later<=now);
         var due=plan.Tick(now,blocked);
@@ -287,6 +327,7 @@ sealed class Host : IDisposable {
         Hint();today?.Draw();
     }
     void ResetClock() {
+        CheckIdle();
         last=Clock.Now;
         plan.Roll(last);
         toast?.Close();CancelNotices();
@@ -309,6 +350,7 @@ sealed class Host : IDisposable {
         TimeZoneInfo.ClearCachedData();ResetClock();
     }));
     void DisplaysChanged(object sender,EventArgs e) => ui.BeginInvoke(new Action(()=>{
+        pet?.Close();
         CancelNotices();
         rest?.Stop();
     }));

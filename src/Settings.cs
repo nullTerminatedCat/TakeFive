@@ -137,8 +137,11 @@ sealed class Settings : Window {
     readonly Hours hours;
     readonly TextBox quietA,quietB;
     readonly CheckBox quiet,privacy,plant,nearby,full,run;
-    readonly Button tabA,tabB,tabC,tabD,add;
-    readonly Border header=new Border(),history=new Border();
+    readonly Button tabA,tabB,tabC,tabD,tabE,add;
+    readonly Border header=new Border(),history=new Border(),garden=new Border();
+    readonly CheckBox smartIdle;
+    readonly TextBox idleMinutes;
+    int species;
     HabitBook book;
     int? sample;
     readonly TextBox popupSeconds,breakSeconds;
@@ -158,25 +161,35 @@ sealed class Settings : Window {
         quietA=Box(Clock.Format(p.QuietStart),76,5);
         quietB=Box(Clock.Format(p.QuietEnd),76,5);
         privacy=Toggle("隐私模式",p.Private);
-        plant=Toggle("显示今日小植物",p.Plant);
+        plant=Toggle("今日面板显示植物",p.Plant);
+        species=Garden.Selected(p);
+        smartIdle=Toggle("智能离席检测",p.SmartIdle);
+        idleMinutes=Box(p.IdleThreshold.ToString(),54,2);
+        idleMinutes.IsEnabled=p.SmartIdle;
+        smartIdle.Checked+=(o,e)=>idleMinutes.IsEnabled=true;
+        smartIdle.Unchecked+=(o,e)=>idleMinutes.IsEnabled=false;
+        var idleCard=Card(Pair(Col(T("智能离席检测",16,Ink,true),
+            T("离席时暂停提醒，回来后间隔重新计时，固定时刻不变。",12,Grey).Gap(t:4)),
+            Row(T("键鼠空闲",13,Grey),idleMinutes.Gap(10),T("分钟",13,Grey).Gap(8,0,19),smartIdle)),10);
+        idleMinutes.ToolTip="连续 1 至 60 分钟没有键鼠操作视为离席";
         nearby=Toggle("顺路提醒",p.Nearby);
         full=Toggle("全屏时暂停弹窗",p.FullScreen);
         run=Toggle("登录 Windows 时自动启动",first || startup);
         var bottom=LocationChoice("右下角",false,!p.CenterPopup);
         center=LocationChoice("屏幕居中",true,p.CenterPopup);
         var position=Card(Pair(Col(T("弹窗位置",16,Ink,true),T("主屏幕 · 静音提醒",13,Grey).Gap(t:5)),
-            Row(bottom,center.Gap(10))),16);
+            Row(bottom,center.Gap(10))),10);
         void SetQuiet() { quietA.IsEnabled=quietB.IsEnabled=quiet.On(); }
         quiet.Click+=(o,e)=>SetQuiet();SetQuiet();
-        var timeCard=Card(Col(hours.Body,Divider().Gap(t:15,b:14),Preference(quiet),
-            Row(quietA,T("至",13,Grey).Gap(12,0,12),quietB).Gap(t:9)),18);
-        var options=Card(Col(T("使用偏好",15,Ink,true),Preference(run).Gap(t:15),
-            Preference(privacy,"隐藏弹窗和托盘提示中的具体内容").Gap(t:15),
-            Preference(nearby,"合并 5 分钟内的其他间隔提醒").Gap(t:15),
-            Preference(full).Gap(t:15),Preference(plant).Gap(t:15)),18);
+        var timeCard=Card(Col(hours.Body,Divider().Gap(t:9,b:9),Preference(quiet),
+            Row(quietA,T("至",13,Grey).Gap(12,0,12),quietB).Gap(t:6)),12);
+        var options=Card(Col(T("使用偏好",15,Ink,true),Preference(run).Gap(t:12),
+            Preference(privacy,"隐藏弹窗和托盘提示中的具体内容").Gap(t:12),
+            Preference(nearby,"合并 5 分钟内的其他间隔提醒").Gap(t:12),
+            Preference(full).Gap(t:12),Preference(plant).Gap(t:12)),12);
         var columns=new System.Windows.Controls.Primitives.UniformGrid{Columns=2};
         columns.Children.Add(timeCard.Gap(r:6));columns.Children.Add(options.Gap(6));
-        timing=Col(position,columns.Gap(t:12));
+        timing=Col(position,idleCard.Gap(t:10),columns.Gap(t:10));
         popupSeconds=Box(p.PopupDuration.ToString(),76,3);
         breakSeconds=Box(p.BreakDuration.ToString(),76,4);
         forceBreak=Toggle("强制休息",p.ForceBreak);
@@ -198,13 +211,15 @@ sealed class Settings : Window {
         tabA=B("我的提醒",()=>Switch(0),3);tabB=B("时间与偏好",()=>Switch(1),3).Gap(4);
         tabC=B("休息模式",()=>Switch(2),3).Gap(4);
         tabD=B("习惯记录",()=>Switch(3),3).Gap(4);
+        tabE=B("休息花园",()=>Switch(4),3).Gap(4);
         summary=T("",13,"#D4F3E7").Gap(t:6);
         heading=Col(T("歇一会儿",25,"White",true),summary);
         add=B("＋  新增提醒",Add);
         add.Foreground=Color(Green);
         var body=new Grid();
         body.Children.Add(list);body.Children.Add(timing);body.Children.Add(breaks);body.Children.Add(history);
-        var tabs=Card(Row(tabA,tabB,tabC,tabD),3,"#E5EDEA",12);
+        body.Children.Add(garden);
+        var tabs=Card(Row(tabA,tabB,tabC,tabD,tabE),3,"#E5EDEA",12);
         tabs.HorizontalAlignment=HorizontalAlignment.Left;
         status=T(first?"开始后常驻系统托盘":"设置仅保存在本机",13,Grey);
         Content=Page(Col(header,Pair(tabs,add).Gap(t:15,b:14)).Gap(24,20,24),
@@ -235,14 +250,31 @@ sealed class Settings : Window {
         var monitor=Card(panel,0,"White",5);
         monitor.BorderBrush=Color("#7BA69F");
         var choice=new RadioButton{GroupName="PopupPosition",Content=Row(monitor,new TextBlock{Text=text,VerticalAlignment=VerticalAlignment.Center}.Gap(12)),
-            Style=(Style)Application.Current.FindResource("Choice"),IsChecked=selected,Width=165,Padding=new Thickness(8,9,8,9)};
+            Style=(Style)Application.Current.FindResource("Choice"),IsChecked=selected,Width=165,Padding=new Thickness(8,5,8,5)};
         System.Windows.Automation.AutomationProperties.SetName(choice,text);
         return choice;
     }
     public void ShowHistory() => Switch(3);
-    public void RefreshHabits(HabitBook current) {
+    public void ShowGarden() => Switch(4);
+    void DrawGarden() {
+        garden.Child=Garden.View(book,species,draft.PlantIndex,plant.On(),
+            i=>{species=i;DrawGarden();},
+            ()=>{draft.PlantIndex=species;plant.IsChecked=true;MarkChanged();DrawGarden();});
+    }
+    public void RefreshHabits(HabitBook current,DateTime anchor=default) {
         book=current;
-        if(history.Visibility==Visibility.Visible) {
+        bool returned=draft.IntervalAnchor!=anchor;
+        draft.IntervalAnchor=anchor;
+        if(returned && list.Visibility==Visibility.Visible)Draw();
+        if(garden.Visibility==Visibility.Visible) {
+            var pet=Toggle("桌面树宠",draft.DesktopPet);
+            pet.Click+=(o,e)=>{draft.DesktopPet=pet.On();MarkChanged();};
+            pet.ToolTip="保存后显示当前植物，可拖动，右键回到花园";
+            var control=Card(Row(T("桌面树宠",14,Ink,true).Gap(r:12),pet),12,"#F5FFFFFF");
+            header.Child=Landscape(Col(T("休息花园",24,"White",true),
+                T($"累计 {book.Points} 积分    ·    今日 +{book.On(Clock.Now).Points}    ·    已解锁 {Garden.Unlocked(book.Points)} / 3",13,"#D4F3E7").Gap(t:6)),100,control,book.On(Clock.Now).Score);
+            DrawGarden();
+        } else if(history.Visibility==Visibility.Visible) {
             header.Child=HabitView.Banner(book,sample);
             history.Child=HabitView.Details(book,score=>{
                 sample=score;
@@ -256,11 +288,12 @@ sealed class Settings : Window {
     void Switch(int page) {
         if(!ReadTime())return;
         list.Display(page==0);timing.Display(page==1);breaks.Display(page==2);
-        history.Display(page==3);
+        history.Display(page==3);garden.Display(page==4);
+        if(page!=4)garden.Child=null;
         sample=null;
-        RefreshHabits(book);
+        RefreshHabits(book,draft.IntervalAnchor);
         add.Display(page==0);
-        var buttons=new[]{tabA,tabB,tabC,tabD};
+        var buttons=new[]{tabA,tabB,tabC,tabD,tabE};
         for(int i=0;i<buttons.Length;i++) {
             buttons[i].Background=Color(i==page?"White":"Transparent");
             buttons[i].Foreground=Color(i==page?Green:Grey);
@@ -280,6 +313,9 @@ sealed class Settings : Window {
         }
         draft.Private=privacy.On();draft.Plant=plant.On();draft.Nearby=nearby.On();draft.FullScreen=full.On();
         draft.CenterPopup=center.IsChecked==true;
+        draft.SmartIdle=smartIdle.On();
+        if(int.TryParse(idleMinutes.Text,out int mins) && mins>=1 && mins<=60)draft.IdleMinutes=mins;
+        else if(draft.SmartIdle)error="离席时间应为 1 至 60 分钟的整数。";
         draft.ForceBreak=forceBreak.On();
         if(int.TryParse(popupSeconds.Text,out int seconds) && seconds>=10 && seconds<=600)draft.PopupSeconds=seconds;
         else if(!draft.ForceBreak)error="普通弹窗停留时间应为 10 至 600 秒的整数。";
