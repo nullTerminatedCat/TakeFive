@@ -112,3 +112,9 @@ Windows 10 / 11 桌面托盘提醒工具，支持定时提醒、游戏与会议�
 - `build.cmd test ui` 在桌面会话中额外检查 WPF 布局、弹窗样式和交互，测试数据和窗口渲染图保存在 `build`。
 - `build.cmd test themes` 使用独立的演示数据检查习惯记录、四种主题、休息花园和桌面树宠。编译所需的壁纸原图存放在 `assets\wallpapers`，对应的资源声明见 `app.rsp`。
 - `build.cmd test desktop` 还会在前台连续三次从今日面板打开提醒设置，验证窗口关闭和焦点切换。使用独立测试配置。
+
+## 赞助
+
+如果「歇一会儿」帮你养成了按时休息的习惯，欢迎用微信扫码请我喝杯咖啡。
+
+<p align="center"><img src="docs/sponsor/wechat-pay.jpg" alt="微信支付收款码" width="220"></p>
