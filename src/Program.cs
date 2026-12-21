@@ -11,8 +11,8 @@ using System.Windows.Threading;
 using Forms=System.Windows.Forms;
 using static Rest.UI;
 
-[assembly:AssemblyVersion("1.2.0.0")]
-[assembly:AssemblyFileVersion("1.2.0.0")]
+[assembly:AssemblyVersion("1.3.0.0")]
+[assembly:AssemblyFileVersion("1.3.0.0")]
 [assembly:AssemblyProduct("TakeFive")]
 
 namespace Rest {
@@ -54,6 +54,9 @@ sealed class Host : IDisposable {
     readonly Forms.NotifyIcon tray=new Forms.NotifyIcon();
     readonly Forms.ContextMenuStrip menu=new Forms.ContextMenuStrip();
     readonly Store store;
+    readonly string historyFile;
+    PathHotkey hotkey;
+    QuickOpen opener;
     readonly IdleMonitor idle=new IdleMonitor();
     readonly FocusDetector focus=new FocusDetector();
     Plan plan;
@@ -61,6 +64,9 @@ sealed class Host : IDisposable {
     Settings settings;
     Today today;
     Pet pet;
+    readonly System.Diagnostics.Stopwatch signTime=new System.Diagnostics.Stopwatch();
+    string signText;
+    int signSeconds;
     string petHint;
     Toast toast;
     Window preview;
@@ -72,12 +78,14 @@ sealed class Host : IDisposable {
         this.signal=signal;
         if(file==null)file=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"HealthyRest","plan.xml");
         store=new Store(file);
+        historyFile=Path.Combine(Path.GetDirectoryName(file),"recent-paths.txt");
         started=File.Exists(file);
         plan=started?store.Load():Plan.Defaults();
         plan.Roll(Clock.Now);
         foreach(var r in plan.Items.Where(r=>r.Later<=last))r.Later=default;
     }
     public void Start() {
+        hotkey=new PathHotkey(ShowPaths);
         tray.Icon=System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
         tray.ContextMenuStrip=menu;
         tray.MouseClick+=(o,e)=>{if(e.Button==Forms.MouseButtons.Left)ShowToday();};
@@ -99,6 +107,8 @@ sealed class Host : IDisposable {
         void Add(string label,Action click) {
             menu.Items.Add(label,null,(o,e)=>ui.BeginInvoke(click));
         }
+        Add("快速打开    "+(hotkey.Active?"Ctrl + Alt + O":"快捷键被占用"),ShowPaths);
+        menu.Items.Add(new Forms.ToolStripSeparator());
         Add("今日提醒",ShowToday);
         Add("习惯记录",ShowHistory);
         Add("休息花园",ShowGarden);
@@ -172,6 +182,15 @@ sealed class Host : IDisposable {
         CancelNotices();
         Save(); Hint(); today?.Draw();
     }
+    void ShowPaths() {
+        if(exiting || locked || sleeping || rest!=null)return;
+        today?.Close();
+        if(opener==null) {
+            opener=new QuickOpen(new PathHistory(historyFile),hotkey.Active);
+            opener.Closed+=(o,e)=>opener=null;
+        }
+        opener.Summon();
+    }
     void Open(bool add=false) {
         today?.Close();
         if(settings==null) {
@@ -212,11 +231,13 @@ sealed class Host : IDisposable {
         next.Automatic=plan.Automatic;
         next.IntervalAnchor=next.SmartIdle?plan.IntervalAnchor:default;
         next.PetX=plan.PetX;next.PetY=plan.PetY;
+        next.LastBreakEnd=plan.LastBreakEnd;
+        next.LongNext=next.Alternate && plan.Alternate && plan.LongNext;
         foreach(var r in next.Items) {
             var old=plan.Items.FirstOrDefault(x=>x.Id==r.Id);
             if(old==null)continue;
             r.Count=old.Count;r.Day=old.Day;r.Fired=old.Fired;
-            bool keep=r.Enabled && old.Enabled && r.Rule==old.Rule && r.Begin(next)==old.Begin(plan);
+            bool keep=r.Enabled && old.Enabled && !r.Passive && r.Rule==old.Rule && r.Begin(next)==old.Begin(plan);
             r.Completed=keep?old.Completed:default;
             r.Pending=keep && old.Pending;
             r.Skip=keep?old.Skip:default;
@@ -245,8 +266,7 @@ sealed class Host : IDisposable {
         if(pending!=null && !idle.Away && !plan.Silent(last)) {
             var items=plan.Items.Where(r=>r.Pending && pending.Contains(r.Id) && r.Active(plan,last)).ToArray();
             if(items.Length>0) {
-                if(plan.ForceBreak)Warn(items);
-                else ShowToast(items);
+                Deliver(items);
             }
         } else if(refreshingTrial && plan.Items.Any(r=>r.Enabled))Trial(plan.Copy());
         return true;
@@ -262,20 +282,28 @@ sealed class Host : IDisposable {
     internal void Trial(Plan draft) {
         if(warning!=null || rest!=null || plan.Focused(Clock.Now))return;
         preview?.Close();
-        var items=draft.Items.Where(r=>r.Enabled).ToList();
-        if(draft.ForceBreak) {
+        EndSign();
+        var items=draft.Items.Where(r=>r.Enabled && !r.Passive).ToList();
+        if(items.Count==0) {
+            var sign=draft.Items.FirstOrDefault(r=>r.Enabled && r.Passive);
+            if(sign!=null)ShowSign(draft,sign);
+            return;
+        }
+        int duration=draft.RoundSeconds(items,DateTime.Now,true);
+        if(duration>0) {
             preview=new BreakWarning(draft,items,true,accept=>{
-                if(accept)StartBreak(draft,items,true);
-            });
+                if(accept)StartBreak(draft,items,true,duration,false);
+            },duration);
         } else preview=new Toast(draft,items,()=>{},true);
         preview.Closed+=(o,e)=>preview=null;
         preview.Show();
     }
     void CancelNotices() {
+        EndSign();
         warning?.Close();
         preview?.Close();
     }
-    void StartBreak(Plan p,List<Reminder> items,bool trial) {
+    void StartBreak(Plan p,List<Reminder> items,bool trial,int duration,bool longRest) {
         if(rest!=null || exiting || locked || sleeping)return;
         UpdateFocus();
         if(plan.Focused(Clock.Now)) {
@@ -284,31 +312,48 @@ sealed class Host : IDisposable {
         }
         if(!trial && (CheckIdle() || p.Silent(Clock.Now)))return;
         today?.Close();
+        opener?.Close();
         pet?.Hide();
         var round=trial?null:plan.Habits.TakeBreak(items);
         if(round!=null)Save();
-        rest=new BreakSession(p.BreakDuration,()=>{
+        rest=new BreakSession(duration,()=>{
             bool completed=rest.Completed;
             rest=null;
-            if(round==null || !completed)return;
+            idle.EndRest();
+            if(trial || !completed)return;
+            plan.FinishRest(DateTime.Now,longRest);
             plan.Habits.FinishBreak(round);
             Save();Hint();today?.Draw();
         });
         rest.Start(BreakWarning.Describe(p,items),trial,p.Wallpaper);
     }
-    void Warn(IEnumerable<Reminder> due) {
+    internal void Deliver(IEnumerable<Reminder> due) {
+        var items=due.Where(r=>!r.Passive).ToList();
+        var now=DateTime.Now;
+        int duration=plan.RoundSeconds(items,now);
+        if(duration>0) {
+            EndSign();
+            toast?.Close();
+            Warn(items,duration,plan.IsLongTurn(now));
+            return;
+        }
+        var sign=due.Where(r=>r.Passive).OrderByDescending(r=>r.Duration).FirstOrDefault();
+        if(sign!=null && warning==null)ShowSign(plan,sign);
+        if(items.Count>0)ShowToast(toast==null?items:toast.VisibleTasks.Concat(items));
+    }
+    void Warn(List<Reminder> items,int duration,bool longRest) {
         preview?.Close();
         warning?.Close();
-        var items=due.ToList();
         warning=new BreakWarning(plan,items,false,accept=>{
             var pending=items.Where(x=>x.Pending).ToList();
             if(pending.Count==0)return;
-            if(accept)StartBreak(plan,pending,false);
+            if(accept && pending.Any(x=>x.CanForce))StartBreak(plan,pending,false,duration,longRest);
+            else if(accept)ShowToast(pending);
             else {
                 foreach(var r in pending)plan.Dismiss(r);
                 Save();Hint();today?.Draw();
             }
-        });
+        },duration,longRest);
         warning.Closed+=(o,e)=>warning=null;
         warning.Show();
     }
@@ -324,8 +369,23 @@ sealed class Host : IDisposable {
         if(toast!=null)ShowToast(toast.VisibleTasks.Where(r=>r.Pending));
         if(warning!=null && !warning.Tasks.Any(r=>r.Pending))warning.Close();
     }
+    void ShowSign(Plan p,Reminder r) {
+        signText=p.Private?"放松一下":string.IsNullOrWhiteSpace(r.Text)?r.Name:r.Text;
+        signSeconds=r.Duration;
+        signTime.Restart();
+        SyncPet();
+    }
+    void EndSign() {
+        if(!signTime.IsRunning)return;
+        signTime.Reset();
+        pet?.ShowSign(null,0,0);
+        if(!plan.DesktopPet)pet?.Close();
+    }
     void SyncPet() {
-        if(!started || !plan.DesktopPet || exiting) {
+        int left=signSeconds-(int)signTime.Elapsed.TotalSeconds;
+        if(signTime.IsRunning && (left<=0 || plan.Silent(Clock.Now) || plan.Focused(Clock.Now) ||
+           locked || sleeping || idle.Away || rest!=null || Native.Full()))EndSign();
+        if(!started || (!plan.DesktopPet && !signTime.IsRunning) || exiting) {
             pet?.Close();pet=null;
             return;
         }
@@ -339,6 +399,7 @@ sealed class Host : IDisposable {
         }
         if(!pet.IsVisible)pet.Show();
         pet.Update(plan,petHint);
+        if(signTime.IsRunning)pet.ShowSign(signText,left,signSeconds);
     }
     void Hint() {
         settings?.RefreshFocus(plan);
@@ -355,7 +416,7 @@ sealed class Host : IDisposable {
         SyncPet();
     }
     bool CheckIdle() {
-        if(started && idle.Poll(plan,locked||sleeping)) {
+        if(started && rest==null && idle.Poll(plan,locked||sleeping)) {
             if(idle.Away){toast?.Close();CancelNotices();}
             Save();Hint();today?.Draw();
         }
@@ -365,7 +426,7 @@ sealed class Host : IDisposable {
         if(signal.WaitOne(0))Open();
         UpdateFocus();
         bool away=CheckIdle();
-        if(plan.DesktopPet)SyncPet();
+        if(plan.DesktopPet || signTime.IsRunning)SyncPet();
         var now=Clock.Now;
         if(!started || last==now)return;
         bool gap=last.AddMinutes(1)!=now;
@@ -375,14 +436,12 @@ sealed class Host : IDisposable {
         bool hadLater=plan.Items.Any(r=>r.Later!=default && r.Later<=now);
         var due=plan.Tick(now,blocked);
         if(blocked||plan.Silent(now)||changed) {toast?.Close();warning?.Close();}
-        if(due.Count>0) {
-            if(plan.ForceBreak)Warn(due);
-            else ShowToast(toast==null?due:toast.VisibleTasks.Concat(due));
-        }
+        if(due.Count>0)Deliver(due);
         if(changed || due.Count>0 || hadLater || saveFailed)Save();
         Hint();today?.Draw();
     }
     void ResetClock() {
+        if(locked || sleeping)opener?.Close();
         UpdateFocus();
         CheckIdle();
         last=Clock.Now;
@@ -420,6 +479,7 @@ sealed class Host : IDisposable {
     }
     public void Dispose() {
         timer.Stop();
+        hotkey?.Dispose();
         SystemEvents.SessionSwitch-=Session;
         SystemEvents.PowerModeChanged-=Power;
         SystemEvents.TimeChanged-=TimeChanged;

@@ -22,15 +22,15 @@ sealed class BreakWarning : FloatingPanel {
     readonly Action<bool> decision;
     readonly List<Reminder> items;
     public IEnumerable<Reminder> Tasks=>items;
-    public BreakWarning(Plan p,IEnumerable<Reminder> tasks,bool trial,Action<bool> decision):base(true,p.CenterPopup) {
+    public BreakWarning(Plan p,IEnumerable<Reminder> tasks,bool trial,Action<bool> decision,int duration=0,bool longRest=false):base(true,p.CenterPopup) {
         this.decision=decision;
         items=tasks.ToList();
         var title=Describe(p,items);
         var message=T(title,16,Ink,true);
         message.TextWrapping=TextWrapping.Wrap;
         message.MaxHeight=60;message.ToolTip=title;
-        var header=Landscape(Col(T(trial?"强制休息预览":"即将休息",17,"White",true),
-            T("全屏休息 "+p.BreakDuration+" 秒",13,"#FAFFFF").Gap(t:3)),68,null,p.Habits.On(Clock.Now).Score);
+        var header=Landscape(Col(T(trial?"强制休息预览":longRest?"即将深度休息":"即将休息",17,"White",true),
+            T("全屏休息 "+(duration>0?duration:p.BreakDuration)+" 秒",13,"#FAFFFF").Gap(t:3)),68,null,p.Habits.On(Clock.Now).Score);
         var track=Card(bar,0,"#DDEFE9",3);
         track.Height=6;track.BorderThickness=new Thickness(0);
         bar.RenderTransformOrigin=new Point(0,.5);

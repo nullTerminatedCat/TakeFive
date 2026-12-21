@@ -9,6 +9,8 @@ sealed class IdleMonitor {
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput input);
     [DllImport("kernel32.dll")] static extern long GetTickCount64();
     long? unavailableSince;
+    long restEnded;
+    public void EndRest() { restEnded=GetTickCount64();unavailableSince=null; }
     public bool Away {get;private set;}
 
     public bool Poll(Plan plan,bool unavailable) {
@@ -18,6 +20,8 @@ sealed class IdleMonitor {
         long ticks=GetTickCount64();
         // LASTINPUTINFO wraps every 49.7 days.
         uint elapsed=unchecked((uint)ticks-input.Tick);
+        // Hands off during a countdown is expected. Don't reset the hourly schedule on return.
+        if(restEnded!=0)elapsed=(uint)Math.Min(elapsed,ticks-restEnded);
         return Observe(plan,DateTime.Now,ticks,ok?(uint?)elapsed:null,unavailable);
     }
 

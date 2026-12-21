@@ -25,6 +25,8 @@ class Tests {
             HabitChecks();
             IdleAndGarden();
             FocusChecks();
+            PathChecks();
+            RestChecks();
             if(args.Contains("themes"))Themes();
             if(args.Contains("ui") || args.Contains("desktop"))Visuals(args.Contains("desktop"));
             Console.WriteLine($"Passed {count} checks.");
@@ -252,6 +254,100 @@ class Tests {
         p.SetMode(FocusMode.Game,At(1).AddDays(1));p.Roll(At(0).AddDays(1));
         Check(p.Focused(At(0,30).AddDays(1)) && !p.Focused(At(1).AddDays(1)),"timed mode spans midnight");
     }
+    static void PathChecks() {
+        string root=Path.GetFullPath(@"build\quick open 中文,示例");
+        Directory.CreateDirectory(root);
+        string doc=Path.Combine(root,"笔记 & 计划.txt");
+        File.WriteAllText(doc,"TakeFive");
+        var directory=PathEntry.Resolve("\""+root+"\\\"");
+        var file=PathEntry.Resolve("  \""+doc+"\"  ");
+        var explorer=directory.LaunchInfo();
+        Check(directory.Folder && directory.FullName==root && explorer.FileName.EndsWith("explorer.exe") &&
+            !explorer.UseShellExecute && explorer.Arguments=="/n,\""+root+"\"","new Explorer window with quoted path");
+        Check(!file.Folder && file.FullName==doc && file.LaunchInfo().UseShellExecute &&
+            file.LaunchInfo().FileName==doc && file.LaunchInfo().Arguments=="","default application for files, no command string");
+        Check(PathEntry.Normalize("~")==Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) &&
+            PathEntry.Normalize("%USERPROFILE%")==PathEntry.Normalize("~") &&
+            PathEntry.Normalize(@"C:\")==@"C:\" && PathEntry.Normalize(@"\\host\share\folder\")==@"\\host\share\folder",
+            "user home, drive root and UNC paths");
+        foreach(var bad in new[]{"https://example.com","cmd /c test","C:abc",@"\\.\pipe\test","\"C:\\test\" /extra"}) {
+            bool rejected=false;
+            try {PathEntry.Normalize(bad);} catch(ArgumentException){rejected=true;}
+            Check(rejected,"reject non-path input "+bad);
+        }
+        string historyPath=Path.GetFullPath("build/test-paths.txt");
+        var history=new PathHistory(historyPath);
+        history.Remove(null);
+        history.Remember(file);history.Remember(directory);history.Remember(file);
+        history=new PathHistory(historyPath);
+        Check(history.Count==2 && history.Search("计划").Single().FullName==doc && history.Search("QUICK OPEN").First().FullName==doc &&
+            history.Search("").Last().Folder,"mixed history persisted and most recent first");
+        history.Remember(new PathEntry(doc.ToUpperInvariant(),false));
+        Check(history.Count==2,"history deduplicated ignoring case");
+        for(int i=0;i<33;i++)history.Remember(new PathEntry(Path.Combine(root,"file"+i+".txt"),false));
+        history=new PathHistory(historyPath);
+        Check(history.Count==30 && history.Search("").Last().Name=="file3.txt","history capped at thirty entries");
+        history.Remove(history.Search("").First());history.Remove(null);
+        Check(new PathHistory(historyPath).Count==0 && File.Exists(doc),"clear only history and leave original files intact");
+    }
+    static Plan RestPlan() {
+        var p=Plan.Defaults();
+        p.ForceBreak=true;p.BreakSeconds=120;p.Alternate=true;p.CooldownMinutes=15;
+        p.Items[1].Style=RestStyle.Popup;
+        p.Items[2].Minutes=60;
+        p.Items[3].Minutes=20;p.Items[3].Style=RestStyle.Pet;p.Items[3].Text="看向 6 米外";
+        return p;
+    }
+    static void RestChecks() {
+        var prior=new Store(Path.GetFullPath("build/older-plan.xml")).Load();
+        Check(prior.Cooldown==0 && !prior.Alternate && new Reminder().Style==RestStyle.Default,"legacy plans keep earlier schedule");
+        var p=RestPlan();var eye=p.Items[3];var stand=p.Items[2];var water=p.Items[0];
+        var due=p.Tick(At(9,50),false);
+        Check(due.Single()==eye && eye.Duration==20 && !eye.Pending && !p.Habits.Open.Any() &&
+            p.RoundSeconds(due,At(9,50))==0,"20 second pet reminder, no forced screen or pending round");
+        p.Complete(eye,At(10),At(10,10));
+        Check(eye.Count==0 && p.Habits.Points==0,"no early pet points");
+        p.Tick(At(10,10),false);
+        due=p.Tick(At(10,30),false);
+        Check(due.Count==4 && p.RoundSeconds(due,At(10,30))==120 && p.Habits.Open.Single().Tasks.Count==3,
+            "one short break for water, movement and simultaneous fixed reminder");
+        p.Habits.FinishBreak(p.Habits.TakeBreak(due));p.FinishRest(At(10,32).AddSeconds(10),false);
+        Check(p.Habits.Points==10 && p.LongNext && !eye.Pending && p.Habits.On(At(11)).Skipped==0,"one score for combined break");
+        Check(p.RoundSeconds(due,At(10,47))==0 && p.RoundSeconds(due,At(10,47).AddSeconds(10))==300,
+            "cooldown ends exactly 15 minutes after completion");
+        Check(p.RoundSeconds(due,At(10,40),true)==120 && p.LongNext,"preview does not use up a long break");
+        Check(!p.Tick(At(11,30),false).Any() && !p.Tick(At(12,10),false).Any(),"lunch suppresses pet and breaks");
+        p.ReturnFromAbsence(At(13));
+        due=p.Tick(At(14),false);
+        Check(p.RoundSeconds(due,At(14))==120,"first break after lunch is short");
+        p.FinishRest(At(14,2),false);
+        var storage=new Store(Path.GetFullPath("build/rest-cycle.xml"));
+        storage.Save(p);p=storage.Load();
+        due=p.Tick(At(15),false);
+        Check(p.Items[3].Passive && p.Items[1].Style==RestStyle.Popup && p.RoundSeconds(due,At(15))==300,
+            "long replaces second short after restart");
+        foreach(var r in due.Where(r=>!r.Passive))p.Dismiss(r);
+        Check(p.IsLongTurn(At(16)) && p.RoundSeconds(p.Tick(At(15,30),false),At(15,30))==0,
+            "decline and plain toilet notice do not consume long break");
+        p.FinishRest(At(16,5),true);
+        Check(p.RoundSeconds(due,At(17))==120,"long followed by short");
+        p.FinishRest(At(17,2),false);
+        Check(!p.IsLongTurn(At(10).AddDays(1)),"new day starts short");
+        p=RestPlan();stand=p.Items[2];water=p.Items[0];
+        stand.Style=RestStyle.Forced;stand.RestSeconds=150;
+        Check(p.RoundSeconds(new[]{water,stand},At(10))==150 && p.RoundSeconds(new[]{water},At(10))==120,
+            "custom duration wins only when applicable, no stacking");
+        p.ForceBreak=false;
+        Check(p.RoundSeconds(new[]{stand},At(10))==0,"master switch disables forced screen");
+        p=RestPlan();p.Items[0].Minutes=24;
+        Check(p.Tick(At(9,50),false).Count==1 && !p.Items[0].Pending && p.Items[0].Next(p,At(9,50))==At(9,54),
+            "passive cue never pulls a full break forward");
+        p=RestPlan();p.Items[3].Style=RestStyle.Popup;p.Items[0].Minutes=24;
+        Check(p.Tick(At(9,50),false).Single()==p.Items[3],"ordinary reminders cannot bring a nearby forced reminder forward");
+        p=RestPlan();p.Mode=FocusMode.Meeting;p.ModeUntil=At(11);
+        Check(!p.Tick(At(9,50),false).Any() && !p.Tick(At(10,30),false).Any() && !p.LongNext,
+            "meeting suppresses both tiers without advancing rotation");
+    }
     static void Themes() {
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
         UI.Theme();
@@ -293,11 +389,13 @@ class Tests {
         Check(saved!=null && saved.DesktopPet && saved.PlantIndex==1,"save selected companion");
         Tree("柠檬");book.Points=15010;w.RefreshHabits(book);Capture(w,"garden-ripe");
         Check(Find<TextBlock>(w).Any(t=>t.Text=="柠檬  ·  结果"),"final harvest");
-        var fg=Native.GetForegroundWindow();
+        // Other windows may change focus while this test pumps the dispatcher.
+        bool petActivated=false;
         saved.PetX=-99999;saved.PetY=-99999;saved.Habits.Points=7999;
         string opened=null;
         Pet Companion() => new Pet(saved,(x,y)=>{},()=>opened="休息花园",()=>opened="提醒设置",()=>opened="今日提醒");
         var pet=Companion();
+        pet.Activated+=(o,e)=>petActivated=true;
         Preview(pet,"pet");
         Check(pet.Left>-99999 && pet.Top>-99999 && !pet.ShowActivated && !pet.ShowInTaskbar &&
             (Native.GetWindowLong(new WindowInteropHelper(pet).Handle,-20)&0x08000000)!=0,"pet safely repositions and does not activate");
@@ -306,7 +404,8 @@ class Tests {
         var wait=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(360)};
         wait.Tick+=(o,e)=>{wait.Stop();frame.Continue=false;};
         wait.Start();Dispatcher.PushFrame(frame);Capture(pet,"pet-reward");
-        Check(Find<TextBlock>(pet).Any(t=>t.Text.Contains("樱桃 · 开花")) && Native.GetForegroundWindow()==fg,
+        Check(Find<TextBlock>(pet).Any(t=>t.Text.Contains("樱桃 · 开花")) && !petActivated &&
+            Native.GetForegroundWindow()!=new WindowInteropHelper(pet).Handle,
             "growth animation reports new stage without stealing focus");
         pet.Hide();pet.Show();pet.Close();
         var area=SystemParameters.WorkArea;
@@ -393,6 +492,7 @@ class Tests {
         var p=Plan.Defaults();
         p.Roll(Clock.Now);
         ModeUI(p.Copy());
+        QuickUI();
         bool saved=false;
         Plan trial=null,committed=null;
         var w=new Settings(p,true,false,(draft,startup)=>{saved=startup;committed=draft;return true;},draft=>trial=draft);
@@ -412,10 +512,10 @@ class Tests {
         Click(w,"休息模式");
         var force=Find<CheckBox>(w).Single(c=>c.Content as string=="强制休息");
         var durations=Find<TextBox>(w).Where(c=>c.IsVisible).ToArray();
-        Check(durations.Length==2 && durations[0].IsEnabled && !durations[1].IsEnabled,"normal duration input");
+        Check(durations.Length==4 && durations[0].IsEnabled && !durations[1].IsEnabled && !durations[3].IsEnabled,"normal duration input");
         durations[0].Text="95";
         force.IsChecked=true;
-        Check(!durations[0].IsEnabled && durations[1].IsEnabled,"break duration input");
+        Check(durations[0].IsEnabled && durations[1].IsEnabled && !durations[2].IsEnabled && durations[3].IsEnabled,"mixed reminder duration inputs");
         durations[1].Text="47";
         var wallpapers=Find<RadioButton>(w).Where(x=>x.GroupName=="RestWallpaper").ToArray();
         Check(wallpapers.Length==8 && wallpapers[0].IsChecked==true,"rotate plus six wallpapers and original");
@@ -456,7 +556,7 @@ class Tests {
         Check(reset.IsVisible && restoredOptions[0].IsVisible,"save keeps current settings tab open");
         Check(Find<TextBlock>(reset).Any(t=>t.Text=="已保存 · 每次休息 47 秒"),"save confirmation with actual seconds");
         Click(reset,"休息模式");
-        var seconds=Find<TextBox>(reset).Single(c=>c.IsVisible && c.IsEnabled);
+        var seconds=Find<TextBox>(reset).Single(c=>c.IsVisible && c.IsEnabled && c.MaxLength==4);
         seconds.Text="10";
         Click(reset,"保存设置");
         Check(reset.IsVisible && seconds.IsVisible && committed.BreakDuration==10,"save changed duration in place");
@@ -465,6 +565,7 @@ class Tests {
         Check(committed.BreakDuration==10 && Find<TextBlock>(reset).Any(t=>t.Text=="有未保存的修改"),
             "edits after save stay isolated from running plan");
         reset.Close();
+        TierUI();
         var existing=new Settings(p,false,false,(draft,startup)=>{saved=startup;return true;},draft=>{});
         existing.Opacity=0;existing.ShowInTaskbar=false;existing.ShowActivated=false;
         existing.Show();existing.UpdateLayout();
@@ -528,6 +629,84 @@ class Tests {
         }
         app.Shutdown();
     }
+    static void TierUI() {
+        var p=RestPlan();Plan saved=null;
+        var w=new Settings(p,false,false,(draft,startup)=>{saved=draft;return true;},draft=>{});
+        Preview(w,"tier-list");
+        Click(w,"休息模式");Capture(w,"tier-settings");
+        var fields=Find<TextBox>(w).Where(t=>t.IsVisible).ToArray();
+        Check(fields.Length==4 && fields[1].Text=="120" && fields[2].Text=="300" && fields[3].Text=="15","recommended settings visible");
+        fields[2].Text="360";fields[3].Text="12";Click(w,"保存设置");
+        Check(saved.Alternate && saved.LongSeconds==360 && saved.CooldownMinutes==12,"custom cycle and cooldown saved");
+        w.Close();
+        var editor=new Editor(p,p.Items[3],false);
+        Preview(editor,"tier-editor");
+        Check(Find<RadioButton>(editor).Single(x=>x.Content as string=="树宠轻提醒").IsChecked==true,
+            "pet style shown in reminder editor");
+        editor.Close();
+        var pet=new Pet(p,(x,y)=>{},()=>{},()=>{},()=>{});
+        bool activated=false;
+        pet.Activated+=(o,e)=>activated=true;
+        Preview(pet,"tier-pet");
+        pet.ShowSign("看向 6 米外",20,20);Capture(pet,"eye-sign");
+        pet.ShowSign("看向 6 米外",7,20);Capture(pet,"eye-progress");
+        Check(!pet.ShowActivated && !activated && Find<TextBlock>(pet).Any(t=>t.Text=="7 秒" && t.IsVisible),"non-activating pet sign counts down");
+        pet.ShowSign(null,0,0);pet.UpdateLayout();
+        Check(!Find<TextBlock>(pet).Any(t=>t.Text=="7 秒" && t.IsVisible),"sign clears at timeout");
+        pet.Close();
+        var warning=new BreakWarning(p,p.Items.Take(3),false,ok=>{},300,true);
+        Preview(warning,"tier-warning");
+        Check(Find<TextBlock>(warning).Any(t=>t.Text=="全屏休息 300 秒"),"long break duration on warning");
+        warning.Close();
+    }
+    static void QuickUI() {
+        using(var first=new PathHotkey(()=>{}))
+        using(var conflict=new PathHotkey(()=>{}))
+            Check(!conflict.Active,"hotkey conflict is handled without stealing it");
+        var history=new PathHistory(Path.GetFullPath("build/quick-ui.txt"));
+        history.Remove(null);
+        string root=Path.GetFullPath(@"build\quick open 中文,示例");
+        string doc=Path.Combine(root,"笔记 & 计划.txt");
+        PathEntry opened=null;
+        var w=new QuickOpen(history,true,x=>opened=x);
+        Preview(w,"paths-empty");
+        void SubmitAndWait(QuickOpen window,Func<bool> done) {
+            var loop=new DispatcherFrame();
+            var start=DateTime.UtcNow;
+            var wait=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(25)};
+            wait.Tick+=(o,e)=>{
+                if(done() || DateTime.UtcNow-start>TimeSpan.FromSeconds(4)){wait.Stop();loop.Continue=false;}
+            };
+            window.Dispatcher.BeginInvoke(new Action(()=>Click(window,"打开  ↵")));
+            wait.Start();Dispatcher.PushFrame(loop);
+        }
+        var input=Find<TextBox>(w).Single();
+        input.Text=root+@"\missing.file";
+        SubmitAndWait(w,()=>Find<TextBlock>(w).Any(t=>t.Text.StartsWith("找不到")));
+        Check(opened==null && history.Count==0 && w.IsVisible && input.IsEnabled,"invalid absolute target leaves history untouched");
+        input.Text=root;
+        SubmitAndWait(w,()=>!w.IsVisible);
+        Check(opened?.Folder==true && opened.FullName==root && history.Count==1,"folder submission succeeds");
+        history.Remember(new PathEntry(@"F:\work\healthy\README.md",false));
+        history.Remember(new PathEntry(@"F:\work\healthy",true));
+        history.Remember(PathEntry.Resolve(doc));
+        w=new QuickOpen(history,true,x=>opened=x);
+        Preview(w,"paths");
+        input=Find<TextBox>(w).Single();
+        input.Text="笔记";
+        Capture(w,"paths-search");
+        SubmitAndWait(w,()=>!w.IsVisible);
+        Check(opened?.FullName==doc && !opened.Folder && history.Count==4,"filtered row opens correct document");
+        w=new QuickOpen(history,false,x=>{throw new System.ComponentModel.Win32Exception(1155);});
+        Preview(w,"paths-fallback");
+        Find<TextBox>(w).Single().Text=root;
+        SubmitAndWait(w,()=>Find<TextBlock>(w).Any(t=>t.Text.StartsWith("无法打开")));
+        Check(w.IsVisible && history.Search("").First().FullName==doc,"association failure does not update recency");
+        Click(w,"×");Check(history.Count==3,"remove one history item");
+        Click(w,"清空记录");Click(w,"确认清空");
+        Check(history.Count==0 && File.Exists(doc),"clear history with confirmation");
+        w.Close();
+    }
     static void ModeUI(Plan p) {
         Settings w=null;
         Plan saved=null;
@@ -573,6 +752,44 @@ class Tests {
             Check(store.Load().Mode==FocusMode.None,"end mode persisted");
             Application.Current.Resources.Remove(typeof(BreakWarning));
         }
+    }
+    static void LiveCycle() {
+        var p=RestPlan();
+        p.SmartIdle=p.Quiet=p.AutoGame=p.AutoMeeting=false;
+        p.BreakSeconds=1;
+        p.Roll(Clock.Now);
+        var items=p.Items.Take(1).ToList();
+        items[0].Pending=true;
+        p.Habits.Offer(Clock.Now,items,new HashSet<string>());
+        var path=Path.GetFullPath("build/tier-host.xml");
+        var store=new Store(path);store.Save(p);
+        var app=Application.Current;
+        var hidden=new Style(typeof(Toast));hidden.Setters.Add(new Setter(Window.OpacityProperty,0d));
+        app.Resources[typeof(Toast)]=hidden;
+        using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset))
+        using(var host=new Host(signal,path)) {
+            host.Deliver(items.Concat(new[]{p.Items[3]}));
+            var notice=app.Windows.OfType<BreakWarning>().Single();
+            Check(!app.Windows.OfType<Pet>().Any(),"no duplicate pet cue alongside full break");
+            notice.Update(TimeSpan.FromSeconds(10));
+            var frame=new DispatcherFrame();
+            var wait=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(50)};
+            var until=DateTime.UtcNow.AddSeconds(4);
+            wait.Tick+=(o,e)=>{
+                if(!app.Windows.OfType<BreakScreen>().Any() || DateTime.UtcNow>=until) {
+                    wait.Stop();frame.Continue=false;
+                }
+            };
+            wait.Start();Dispatcher.PushFrame(frame);
+            var saved=store.Load();
+            Check(saved.Habits.Points==10 && saved.LongNext && saved.Cooling(DateTime.Now),
+                "completed dispatcher session persists next round and actual cooldown timestamp");
+            host.Deliver(items);
+            var toast=app.Windows.OfType<Toast>().Single();
+            Check(!app.Windows.OfType<BreakWarning>().Any(),"live cooldown routes forced task to a normal toast");
+            toast.Close();
+        }
+        app.Resources.Remove(typeof(Toast));
     }
     static void BreakChecks(Plan p) {
         int declined=0,accepted=0;
@@ -636,6 +853,7 @@ class Tests {
             Check(displays.Length>0 && displays.All(s=>Find<TextBlock>(s).Any(t=>t.Text=="00:10")),
                 "trial starts with ten seconds instead of fixed five");
         }
+        LiveCycle();
         app.Resources.Remove(typeof(BreakWarning));
         bool expired=false;
         var live=new BreakSession(1,()=>{expired=true;frame.Continue=false;});

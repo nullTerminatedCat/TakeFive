@@ -194,7 +194,7 @@ sealed class Today : FloatingPanel {
             UIElement right=null;
             if(r.Pending) {
                 right=Row(B("跳过",()=>{plan.Dismiss(r);Update();},3),B("完成",()=>{plan.Complete(r,Clock.Now);Update();},1));
-            } else if(!r.Fixed && r.Later==default && n.Date==now.Date && n<=now.AddMinutes(10) && !plan.Silent(now) && r.Skip<=now && r.Completed!=now) {
+            } else if(!r.Passive && !r.Fixed && r.Later==default && n.Date==now.Date && n<=now.AddMinutes(10) && !plan.Silent(now) && r.Skip<=now && r.Completed!=now) {
                 var early=B(r.Kind==0?"刚喝过了":"提前完成",()=>{plan.Complete(r,Clock.Now,n);Update();},2);
                 early.ToolTip="跳过 "+Clock.Label(n)+" 的提醒";
                 right=early;

@@ -42,6 +42,10 @@ sealed class Editor : Window {
     readonly Plan plan;
     readonly TextBox name,message,minutes,times;
     readonly RadioButton interval,fixedTime;
+    readonly RadioButton[] styles;
+    readonly TextBox restSeconds;
+    readonly TextBlock styleHint;
+    readonly StackPanel customDuration;
     readonly CheckBox reset,own,enabled;
     readonly Hours hours;
     readonly TextBlock preview;
@@ -49,7 +53,7 @@ sealed class Editor : Window {
     public bool Remove;
     public Editor(Plan p,Reminder task, bool adding) {
         this.task=task; plan=p;
-        WindowStyle(this,adding?"新增提醒":"编辑提醒",584,645);
+        WindowStyle(this,adding?"新增提醒":"编辑提醒",584,756);
         WindowStartupLocation=WindowStartupLocation.CenterOwner;
         name=Box(task.Name,0,22);message=Box(task.Text,0,64);
         minutes=Box(task.Minutes.ToString(),80,4);
@@ -65,6 +69,22 @@ sealed class Editor : Window {
         timeFields=Col(times.Gap(t:14),T("用空格或逗号分开多个时刻，例如 10:30，15:30",13,Grey).Gap(t:8));
         preview=T("",13,Green,true);
         preview.TextWrapping=TextWrapping.Wrap;
+        styles=new[]{"跟随全局","普通弹窗","强制休息","树宠轻提醒"}.Select((label,i)=>
+            new RadioButton{Content=label,GroupName="RestStyle",IsChecked=(int)task.Style==i,
+                Style=(Style)Application.Current.FindResource("Choice"),Width=116}.Gap(r:6)).ToArray();
+        restSeconds=Box(task.Duration.ToString(),65,4);
+        string shortValue=task.Style==RestStyle.Forced?restSeconds.Text:p.BreakDuration.ToString();
+        string signValue=task.Passive?restSeconds.Text:"20";
+        styles[2].Unchecked+=(o,e)=>shortValue=restSeconds.Text;
+        styles[3].Unchecked+=(o,e)=>signValue=restSeconds.Text;
+        styles[2].Checked+=(o,e)=>restSeconds.Text=shortValue;
+        styles[3].Checked+=(o,e)=>restSeconds.Text=signValue;
+        restSeconds.ToolTip="此提醒的时长，1 至 3600 秒";
+        styleHint=T("",12,Grey);
+        styleHint.TextWrapping=TextWrapping.Wrap;
+        customDuration=Row(restSeconds,T("秒",13,Grey).Gap(7));
+        var delivery=Card(Col(T("提醒方式",14,Ink,true),Row(styles).Gap(t:9),
+            Pair(styleHint.Gap(r:10),customDuration).Gap(t:9)),14);
         var del=B("删除提醒",()=>{
             if(MessageBox.Show(this,"删除「"+task.Name+"」及其今日记录？","删除提醒",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)==MessageBoxResult.Yes) {
                 Remove=true;DialogResult=true;
@@ -75,7 +95,7 @@ sealed class Editor : Window {
             Col(Card(Col(T("提醒名称",13,Grey),name.Gap(t:6),
                 T("弹窗文案",13,Grey).Gap(t:12),message.Gap(t:6),
                 Row(interval.Gap(r:25),fixedTime).Gap(t:18),intervalFields,timeFields)),
-            Card(Col(own,hours.Body.Gap(t:8))).Gap(t:10),
+            delivery.Gap(t:10),Card(Col(own,hours.Body.Gap(t:8))).Gap(t:10),
             Card(Col(T("接下来三次",13,Green),preview.Gap(t:6)),14,Mint).Gap(t:10)).Gap(24,0,24,6),
             Pair(del,Row(B("取消",Close), B("确定",Save,1).Gap(10))).Gap(24,12,24,18));
         AddHandler(TextBox.TextChangedEvent,new TextChangedEventHandler((o,e)=>Refresh()));
@@ -87,6 +107,13 @@ sealed class Editor : Window {
         r.Name=name.Text.Trim();
         r.Text=string.IsNullOrWhiteSpace(message.Text)?r.Name:message.Text.Trim();
         r.Own=own.On();r.Enabled=enabled.On();
+        int selected=Array.FindIndex(styles,b=>b.IsChecked==true);
+        if(selected<0)return "请选择提醒方式。";
+        r.Style=(RestStyle)selected;
+        if(r.Style==RestStyle.Forced || r.Passive) {
+            if(!int.TryParse(restSeconds.Text,out r.RestSeconds) || r.RestSeconds<1 || r.RestSeconds>3600)
+                return "此提醒时长应为 1 至 3600 秒的整数。";
+        }
         if(r.Own) {
             string error=hours.Read(out r.Start,out r.End,out r.Days);
             if(error!=null)return error;
@@ -110,6 +137,10 @@ sealed class Editor : Window {
         hours.Body.Display(own.On());
         var r=task.Copy();
         var error=Read(r);
+        customDuration.Display(r.Passive || r.Style==RestStyle.Forced);
+        styleHint.Text=r.Passive?"树宠举牌倒计时，不遮屏、不计分。建议使用简短文案。":
+            r.Style==RestStyle.Forced?(plan.ForceBreak?"独立设置短休秒数，仍遵守长短交替和冷却。":"强制休息总开关已关闭，当前只显示普通弹窗。"):
+            r.Style==RestStyle.Popup?"只显示静音弹窗，不单独触发全屏休息。":"当前为"+r.RestLabel(plan)+"，随「休息模式」调整。";
         var labels=new List<string>();
         DateTime after=Clock.Now;
         if(error==null) for(int i=0;i<3;i++) {
@@ -145,8 +176,8 @@ sealed class Settings : Window {
     int species;
     HabitBook book;
     int? sample;
-    readonly TextBox popupSeconds,breakSeconds;
-    readonly CheckBox forceBreak;
+    readonly TextBox popupSeconds,breakSeconds,longSeconds,cooldown;
+    readonly CheckBox forceBreak,alternate;
     readonly RadioButton center;
     readonly TextBlock summary,status;
     readonly StackPanel heading;
@@ -197,19 +228,34 @@ sealed class Settings : Window {
         forceBreak=Toggle("强制休息",p.ForceBreak);
         var normal=Card(Pair(Col(T("普通弹窗停留时间",16,Ink,true),T("可设 10 至 600 秒。鼠标停在弹窗上时暂停计时。",13,Grey).Gap(t:5)),
             Row(popupSeconds,T("秒").Gap(10))),14);
-        var duration=Pair(Col(T("每次休息",15,Ink,true),T("可设 1 至 3600 秒，同一时刻的提醒合并休息一次。",13,Grey).Gap(t:4)),
+        longSeconds=Box(p.LongDuration.ToString(),70,4);
+        cooldown=Box(p.Cooldown.ToString(),60,3);
+        alternate=Toggle("长短交替",p.Alternate);
+        var duration=Pair(Col(T("默认短休",15,Ink,true),T("每项可在「编辑」里单独设置，同一时间只休息一次。",13,Grey).Gap(t:4)),
             Row(breakSeconds,T("秒").Gap(10)));
+        var rotation=Pair(Col(T("长短交替",15,Ink,true),
+            T("第二轮换成长休。拒绝和试弹不计入，午休后重新开始。",12,Grey).Gap(t:4)),
+            Row(T("长休",13,Grey).Gap(r:9),longSeconds,T("秒",13,Grey).Gap(7,0,15),alternate));
+        var gap=Pair(Col(T("休息冷却",15,Ink,true),T("全屏结束后，冷却期间只弹普通提醒。填 0 关闭，最长 120 分钟。",12,Grey).Gap(t:4)),
+            Row(cooldown,T("分钟").Gap(10)));
         void Mode() {
-            popupSeconds.IsEnabled=!forceBreak.On();
-            duration.IsEnabled=forceBreak.On();
-            duration.Opacity=forceBreak.On()?1:.65;
+            duration.IsEnabled=rotation.IsEnabled=gap.IsEnabled=forceBreak.On();
+            longSeconds.IsEnabled=alternate.On();
+            duration.Opacity=rotation.Opacity=gap.Opacity=forceBreak.On()?1:.6;
         }
+        alternate.Checked+=(o,e)=>{
+            if(int.TryParse(breakSeconds.Text,out int shorter) && int.TryParse(longSeconds.Text,out int longer) &&
+                longer<=shorter && shorter<3600)longSeconds.Text=Math.Min(3600,shorter*2).ToString();
+            Mode();
+        };
+        alternate.Unchecked+=(o,e)=>Mode();
         forceBreak.Checked+=(o,e)=>Mode();forceBreak.Unchecked+=(o,e)=>Mode();Mode();
-        breaks=Col(normal,Wallpapers.Picker(draft).Gap(t:10),Card(Col(
-            Pair(Col(T("强制休息",16,Ink,true),T("适用于所有开启的提醒。预告固定 10 秒，悬停不会暂停。",13,Grey).Gap(t:5)),forceBreak),
-            Divider().Gap(t:9,b:9),duration,
-            Card(Col(T("10 秒内可拒绝本次。进入全屏后，需等倒计时结束才能返回。",13,Green,true),
-                T("「试弹一次」使用上方填写的时长，不计入习惯分和完成记录。",13,Grey).Gap(t:5)),10,Mint).Gap(t:10)),14).Gap(t:10));
+        breaks=Col(normal,Card(Col(
+            Pair(Col(T("强制休息",16,Ink,true),T("全屏总开关。预告 10 秒内可拒绝，进入后需等倒计时结束。",13,Grey).Gap(t:5)),forceBreak),
+            Divider().Gap(t:10,b:10),duration,Divider().Gap(t:10,b:10),rotation,
+            Divider().Gap(t:10,b:10),gap,
+            Card(T("「试弹一次」预览短休，不影响轮次、冷却或积分。",13,Green,true),9,Mint).Gap(t:12)),14).Gap(t:10),
+            Wallpapers.Picker(draft).Gap(t:10));
         tabA=B("我的提醒",()=>Switch(0),3);tabB=B("时间与偏好",()=>Switch(1),3).Gap(4);
         tabC=B("休息模式",()=>Switch(2),3).Gap(4);
         tabD=B("习惯记录",()=>Switch(3),3).Gap(4);
@@ -336,9 +382,16 @@ sealed class Settings : Window {
         else if(draft.SmartIdle)error="离席时间应为 1 至 60 分钟的整数。";
         draft.ForceBreak=forceBreak.On();
         if(int.TryParse(popupSeconds.Text,out int seconds) && seconds>=10 && seconds<=600)draft.PopupSeconds=seconds;
-        else if(!draft.ForceBreak)error="普通弹窗停留时间应为 10 至 600 秒的整数。";
+        else error="普通弹窗停留时间应为 10 至 600 秒的整数。";
         if(int.TryParse(breakSeconds.Text,out int duration) && duration>=1 && duration<=3600)draft.BreakSeconds=duration;
-        else if(draft.ForceBreak)error="每次休息时间应为 1 至 3600 秒的整数。";
+        else if(draft.ForceBreak)error="短休应为 1 至 3600 秒的整数。";
+        draft.Alternate=alternate.On();
+        if(int.TryParse(longSeconds.Text,out int longer) && longer>=1 && longer<=3600)draft.LongSeconds=longer;
+        else if(draft.ForceBreak && draft.Alternate)error="长休应为 1 至 3600 秒的整数。";
+        if(draft.ForceBreak && draft.Alternate && draft.LongDuration<=draft.BreakDuration)
+            error="长休秒数应大于默认短休秒数。";
+        if(int.TryParse(cooldown.Text,out int gap) && gap>=0 && gap<=120)draft.CooldownMinutes=gap;
+        else if(draft.ForceBreak)error="冷却时间应为 0 至 120 分钟的整数。";
         if(error==null)return true;
         MessageBox.Show(this,error,Title);return false;
     }
@@ -360,7 +413,7 @@ sealed class Settings : Window {
                 next.Foreground=Color(r.Enabled?Green:Grey);
             };
             toggle.Click+=(o,e)=>refresh(); refresh();
-            var desc=T(r.Rule+(r.Own?"  ·  独立时段":""),13,Grey).Gap(t:5);desc.ToolTip=desc.Text;
+            var desc=T(r.Rule+(r.Own?"  ·  独立时段":"")+"  ·  "+r.RestLabel(draft),13,Grey).Gap(t:5);desc.ToolTip=desc.Text;
             var upcoming=Col(T("下次提醒",12,Grey),next.Gap(t:4));upcoming.Width=142;
             list.Children.Add(Card(Pair(Col(name,desc),
                 Row(upcoming.Gap(10),B("编辑",()=>Edit(r,false),3).Gap(r:16),toggle),badge),18).Gap(b:10));
@@ -389,6 +442,7 @@ sealed class Settings : Window {
         if(!commit(draft.Copy(),run.On()))return;
         if(first){Close();return;}
         status.Text=focus.Body.Visibility==Visibility.Visible?"已保存 · 自动识别设置已生效":
+            draft.ForceBreak && draft.Alternate?$"已保存 · 短休 {draft.BreakDuration} 秒 / 长休 {draft.LongDuration} 秒 · 冷却 {draft.Cooldown} 分钟":
             draft.ForceBreak?"已保存 · 每次休息 "+draft.BreakDuration+" 秒":"已保存 · 普通弹窗 "+draft.PopupDuration+" 秒";
         status.Foreground=Color(Green);
     }

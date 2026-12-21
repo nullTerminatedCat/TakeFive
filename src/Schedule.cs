@@ -6,6 +6,8 @@ using System.IO;
 using System.Xml.Serialization;
 
 namespace Rest {
+public enum RestStyle { Default, Popup, Forced, Pet }
+
 public sealed class Plan {
     public int Start = 540, End = 1080, Days = 127;
     public bool Quiet, Private, Nearby, FullScreen, CenterPopup;
@@ -16,6 +18,11 @@ public sealed class Plan {
     public bool ForceBreak;
     public string Wallpaper="rotate";
     public int PopupSeconds=60, BreakSeconds=300;
+    public bool Alternate,LongNext;
+    public int LongSeconds=300,CooldownMinutes;
+    public DateTime LastBreakEnd;
+    [XmlIgnore] public int LongDuration => Math.Max(1,Math.Min(3600,LongSeconds));
+    [XmlIgnore] public int Cooldown => Math.Max(0,Math.Min(120,CooldownMinutes));
     [XmlIgnore] public int PopupDuration => Math.Max(10,Math.Min(600,PopupSeconds));
     [XmlIgnore] public int BreakDuration => Math.Max(1,Math.Min(3600,BreakSeconds));
     public bool Plant = true;
@@ -64,6 +71,20 @@ public sealed class Plan {
     }
     public bool Silent(DateTime time) => time < PauseUntil || TimedMode(time) ||
         (Quiet && Clock.Minute(time) >= QuietStart && Clock.Minute(time) < QuietEnd);
+    public bool Cooling(DateTime now) => LastBreakEnd!=default && now>=LastBreakEnd &&
+        now-LastBreakEnd<TimeSpan.FromMinutes(Cooldown);
+    public bool IsLongTurn(DateTime now) => Alternate && LongNext && LastBreakEnd.Date==now.Date &&
+        !(Quiet && Clock.Minute(LastBreakEnd)<QuietStart && Clock.Minute(now)>=QuietEnd);
+    public int RoundSeconds(IEnumerable<Reminder> items,DateTime now,bool trial=false) {
+        if(!ForceBreak || (!trial && Cooling(now)))return 0;
+        int seconds=items.Where(r=>r.CanForce).Select(r=>r.Style==RestStyle.Forced?r.Duration:BreakDuration)
+            .DefaultIfEmpty(0).Max();
+        return seconds>0 && !trial && IsLongTurn(now)?Math.Max(seconds,LongDuration):seconds;
+    }
+    public void FinishRest(DateTime ended,bool wasLong) {
+        LastBreakEnd=ended;
+        LongNext=Alternate && !wasLong;
+    }
     public bool Roll(DateTime today) {
         bool changed = Habits.Rollover(today);
         if(IntervalAnchor.Date!=today.Date)IntervalAnchor=default;
@@ -105,13 +126,15 @@ public sealed class Plan {
             if(!later && !r.Scheduled(this, now)) continue;
             r.Fired.Add(now);
             if(blocked || Automatic!=FocusMode.None || Silent(now)) continue;
+            if(r.Passive) {due.Add(r);continue;}
             if(later)repeated.Add(r.Id);
             r.Pending = true;
             r.Later = DateTime.MinValue;
             due.Add(r);
         }
-        if(Nearby && due.Any(r => !r.Fixed)) {
-            foreach(var r in Items.Where(x => x.Enabled && !x.Fixed && !x.Pending && x.Later == default)) {
+        if(Nearby && due.Any(r => !r.Fixed && !r.Passive)) {
+            foreach(var r in Items.Where(x => x.Enabled && !x.Fixed && !x.Passive && !x.Pending && x.Later == default)) {
+                if(ForceBreak && !due.Any(x=>!x.Passive && !x.Fixed && x.CanForce==r.CanForce))continue;
                 var next = r.Next(this, now);
                 if(r.Active(this, now) && !r.Fired.Contains(now) && next.Date == now.Date && next <= now.AddMinutes(5)) {
                     r.Skip = next;
@@ -120,11 +143,12 @@ public sealed class Plan {
                 }
             }
         }
-        Habits.Offer(now,due,repeated);
+        Habits.Offer(now,due.Where(r=>!r.Passive).ToList(),repeated);
         Habits.Retain(Items);
         return due;
     }
     public void Complete(Reminder r, DateTime now, DateTime early=default) {
+        if(r.Passive)return;
         if(early!=default) {
             if(r.Pending || r.Fixed || r.Later!=default || early<=now || early>now.AddMinutes(10) ||
                early!=r.Next(this,now) || r.Completed==now)return;
@@ -139,6 +163,14 @@ public sealed class Plan {
 }
 
 public sealed class Reminder {
+    public RestStyle Style;
+    public int RestSeconds=20;
+    [XmlIgnore] public int Duration => Math.Max(1,Math.Min(3600,RestSeconds));
+    [XmlIgnore] public bool Passive => Style==RestStyle.Pet;
+    [XmlIgnore] public bool CanForce => Style==RestStyle.Default || Style==RestStyle.Forced;
+    public string RestLabel(Plan p) => Passive?$"树宠 {Duration} 秒":
+        !p.ForceBreak || !CanForce?"普通弹窗":
+        $"强制 {(Style==RestStyle.Forced?Duration:p.BreakDuration)} 秒";
     public string Id = Guid.NewGuid().ToString("N");
     public int Kind = 4;
     public string Name = "", Text = "", Times = "";

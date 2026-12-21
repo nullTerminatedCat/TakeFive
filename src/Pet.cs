@@ -40,6 +40,8 @@ sealed class Pet : FloatingPanel {
     readonly TextBlock next=T("",14,Green,true), encouragement=T("",13,Ink);
     readonly PetMessages messages=new PetMessages();
     readonly Border bubble;
+    readonly Border sign,fill=Card(null,0,"#9CE6BA",2);
+    readonly TextBlock cue=T("",12,"White",true),remaining=T("",12,"#BCF8D6",true);
     readonly Action<double,double> moved;
     int taps;
     Viewbox plant;
@@ -61,6 +63,14 @@ sealed class Pet : FloatingPanel {
         bubble.VerticalAlignment=VerticalAlignment.Top;
         bubble.BorderBrush=Color("#A2D8C2");
         body.Children.Add(bubble.Gap(t:5));
+        var track=Card(fill,0,"#468878",2);
+        track.Height=3;
+        track.BorderThickness=fill.BorderThickness=new Thickness(0);
+        fill.RenderTransformOrigin=new Point(0,.5);
+        sign=Card(Col(Pair(cue,remaining.Gap(5)),track.Gap(t:4)),7,"#155D52",12);
+        sign.VerticalAlignment=VerticalAlignment.Top;
+        sign.IsHitTestVisible=false;sign.Display(false);
+        body.Children.Add(sign.Gap(2,2,2));
         Content=body;
         next.MaxWidth=330;next.TextWrapping=TextWrapping.Wrap;
         var tip=new ToolTip{FontFamily=FontFamily,Template=(ControlTemplate)FindResource("PetTip"),
@@ -144,6 +154,15 @@ sealed class Pet : FloatingPanel {
             React(text);
         }
         points=total;
+    }
+    internal void ShowSign(string text,int seconds,int total) {
+        bool show=seconds>0 && total>0;
+        bool entering=show && sign.Visibility!=Visibility.Visible;
+        sign.Display(show);bubble.Display(!show);
+        if(!show)return;
+        cue.Text=text;remaining.Text=seconds+" 秒";
+        fill.RenderTransform=new ScaleTransform((double)seconds/total,1);
+        if(entering && SystemParameters.ClientAreaAnimation)Garden.Bounce(plant);
     }
     internal void Interact() {
         int effect=taps++%3;
