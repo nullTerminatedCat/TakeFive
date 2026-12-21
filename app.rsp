@@ -3,6 +3,7 @@
 -win32icon:build\Rest.ico
 -win32manifest:src\App.manifest
 -resource:src\Theme.xaml,Theme
+-resource:docs\sponsor\wechat-pay.jpg,Sponsor.WeChat
 -resource:assets\wallpapers\14560_1k.jpg,Wallpaper.14560
 -resource:assets\wallpapers\16017_1k.jpg,Wallpaper.16017
 -resource:assets\wallpapers\16096_1k.jpg,Wallpaper.16096

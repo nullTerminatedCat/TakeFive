@@ -279,7 +279,8 @@ sealed class Settings : Window {
         Content=Page(Col(header,Pair(tabs,add).Gap(t:15,b:14)).Gap(24,20,24),
             body.Gap(24,0,24,0),
             Col(Divider(),Pair(status,
-                Row(test,B(first?"开始提醒":"保存设置",Save,1).Gap(10))).Gap(0,14,0,18)).Gap(24,8,24));
+                Row(B("支持作者",SupportWindow.Open,3).Gap(r:10),test,
+                    B(first?"开始提醒":"保存设置",Save,1).Gap(10))).Gap(0,14,0,18)).Gap(24,8,24));
         Switch(0);
         AddHandler(TextBox.TextChangedEvent,new TextChangedEventHandler((o,e)=>MarkChanged()));
         AddHandler(System.Windows.Controls.Primitives.ToggleButton.CheckedEvent,new RoutedEventHandler((o,e)=>MarkChanged()));

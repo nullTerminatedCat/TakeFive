@@ -486,6 +486,39 @@ class Tests {
         using(var file=File.Create("build/"+name+".png"))enc.Save(file);
         Check(view.ActualWidth>100 && view.ActualHeight>80,name+" layout");
     }
+    static void SupportUI(Window settings) {
+        var app=Application.Current;
+        var hidden=new Style(typeof(SupportWindow));
+        hidden.Setters.Add(new Setter(Window.OpacityProperty,0d));
+        hidden.Setters.Add(new Setter(Window.ShowActivatedProperty,false));
+        hidden.Setters.Add(new Setter(Window.ShowInTaskbarProperty,false));
+        app.Resources[typeof(SupportWindow)]=hidden;
+        Click(settings,"支持作者");
+        var dialog=app.Windows.OfType<SupportWindow>().Single();
+        Capture(dialog,"support");
+        Check(Find<TextBlock>(dialog).Any(t=>t.IsVisible && t.Text.Contains("自愿支持 5 元") &&
+            t.Text.Contains("不影响任何功能")),"support discloses fixed amount and optional nature");
+        var code=Find<Image>(dialog).Single();
+        Check(code.Source is BitmapSource source && source.PixelWidth>0 && code.ActualHeight>250 &&
+            code.Stretch==Stretch.Uniform,"offline payment image displayed at original aspect ratio");
+        using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset))
+        using(var host=new Host(signal,Path.GetFullPath("build/support-plan.xml"))) {
+            var item=host.BuildMenu().Items.Cast<System.Windows.Forms.ToolStripItem>().Single(x=>x.Text=="支持作者");
+            void FromTray() {
+                item.PerformClick();
+                Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background,new Action(()=>{}));
+            }
+            FromTray();
+            Check(app.Windows.OfType<SupportWindow>().Single()==dialog,"tray reuses settings support window");
+            Click(dialog,"关闭");
+            Check(!app.Windows.OfType<SupportWindow>().Any() && settings.IsVisible,"closing support keeps settings open");
+            FromTray();
+            var reopened=app.Windows.OfType<SupportWindow>().Single();
+            Check(reopened.IsVisible && reopened!=dialog,"tray opens support after close");
+            reopened.Close();
+        }
+        app.Resources.Remove(typeof(SupportWindow));
+    }
     static void Visuals(bool desktop) {
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
         UI.Theme();
@@ -503,6 +536,8 @@ class Tests {
         smart.IsChecked=false;
         Check(!threshold.IsEnabled,"idle threshold disabled by switch");
         smart.IsChecked=true;threshold.Text="12";
+        SupportUI(w);
+        Check(threshold.Text=="12" && threshold.IsVisible && committed==null,"support preserves unsaved edits");
         var choices=Find<RadioButton>(w).Where(x=>x.GroupName=="PopupPosition").ToArray();
         Check(choices.Length==2 && choices[0].IsChecked==true && !p.CenterPopup,"bottom right by default");
         choices[1].IsChecked=true;

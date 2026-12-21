@@ -11,8 +11,8 @@ using System.Windows.Threading;
 using Forms=System.Windows.Forms;
 using static Rest.UI;
 
-[assembly:AssemblyVersion("1.3.0.0")]
-[assembly:AssemblyFileVersion("1.3.0.0")]
+[assembly:AssemblyVersion("1.3.1.0")]
+[assembly:AssemblyFileVersion("1.3.1.0")]
 [assembly:AssemblyProduct("TakeFive")]
 
 namespace Rest {
@@ -101,13 +101,13 @@ sealed class Host : IDisposable {
         timer.Start();
         if(!started)Open();
     }
-    void BuildMenu() {
+    internal Forms.ContextMenuStrip BuildMenu() {
         foreach(var item in menu.Items.Cast<Forms.ToolStripItem>().ToArray())item.Dispose();
         menu.Items.Clear();
         void Add(string label,Action click) {
             menu.Items.Add(label,null,(o,e)=>ui.BeginInvoke(click));
         }
-        Add("快速打开    "+(hotkey.Active?"Ctrl + Alt + O":"快捷键被占用"),ShowPaths);
+        Add("快速打开    "+(hotkey?.Active==true?"Ctrl + Alt + O":"快捷键被占用"),ShowPaths);
         menu.Items.Add(new Forms.ToolStripSeparator());
         Add("今日提醒",ShowToday);
         Add("习惯记录",ShowHistory);
@@ -137,7 +137,14 @@ sealed class Host : IDisposable {
             menu.Items.Add(new Forms.ToolStripSeparator());
         }
         Add("提醒设置",()=>Open());
+        Add("支持作者",()=>{
+            if(exiting || locked || sleeping || rest!=null)return;
+            today?.Close();
+            SupportWindow.Open();
+        });
+        menu.Items.Add(new Forms.ToolStripSeparator());
         Add("退出",Quit);
+        return menu;
     }
     internal void SetMode(FocusMode mode,DateTime until) {
         if(!started)return;
